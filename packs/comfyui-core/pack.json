@@ -1,0 +1,40 @@
+{
+  "name": "ComfyUI 核心节点",
+  "nodes": [
+    {
+      "type": "SaveImage",
+      "display_name": "Save Image",
+      "category": "image",
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE"
+        },
+        {
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": true,
+          "default": "ComfyUI"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE"
+        },
+        {
+          "name": "file_path",
+          "type": "STRING"
+        },
+        {
+          "name": "files",
+          "type": "AGENT_FILES"
+        }
+      ],
+      "preview": {
+        "type": "image",
+        "prefixFrom": "filename_prefix"
+      }
+    }
+  ]
+}

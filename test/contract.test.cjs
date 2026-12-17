@@ -3,24 +3,15 @@
 // user's panel.
 const { client, host, executor, grabFunction, buildFunction, ok, eq, report } = require('./harness.cjs')
 
-// ---- a source's menu: which object owns it, which items it declares --------------------------
-const menuKit = new Function(
-  'sourceOfHome', 'backends',
-  grabFunction(client, 'menuItemsOf') + '\n' + grabFunction(client, 'menuItemOf')
-  + '\n' + grabFunction(client, 'menuOwnerOf')
-  + '\nreturn { menuItemsOf, menuItemOf, menuOwnerOf }',
-)(
-  (id) => (id === 'mixed' ? { id: 'mixed', menu: { items: [{ id: 'nodes', rows() {}, panel() {} }] } } : null),
-  [{ id: 'comfyui', menu: { items: [{ id: 'workflows', panel() {} }] } }],
-)
-
-eq('a plain source draws no menu', menuKit.menuItemsOf(null), [])
-eq('an item with nothing to show is ignored',
-  menuKit.menuItemsOf({ id: 'x', menu: { items: [{ id: 'nodes' }] } }), [])
-eq('a declared item is kept', menuKit.menuItemsOf({ id: 'x', menu: { items: [{ id: 'nodes', rows() {} }] } }).length, 1)
-ok('a registered source owns its menu', menuKit.menuOwnerOf('mixed')?.id === 'mixed')
-ok('a backend of the same name owns one too', menuKit.menuOwnerOf('comfyui')?.id === 'comfyui')
-eq('local has no owner: the canvas draws it', menuKit.menuOwnerOf('local'), null)
+// Source labels are searchable independently of pack or node identity.
+const filter = buildFunction(client, 'filterPacks', {})
+const packs = [{ id: 'A/main', name: 'Tools', sources: ['OpenCV'], nodes: [{ type: 'A/main/Echo' }, { type: 'A/main/Other' }] },
+  { id: 'B/main', name: 'Studio', nodes: [{ type: 'B/main/Echo' }] }]
+eq('all packs in one library', filter(packs, ''), packs)
+eq('source match returns the whole pack', filter(packs, ' opencv '), [packs[0]])
+eq('a node may match across packs', filter(packs, 'echo').map(p => p.nodes[0].type), ['A/main/Echo','B/main/Echo'])
+eq('search only changes the presented subset', packs[0].nodes.length, 2)
+eq('unknown searches yield an empty library', filter(packs, 'impossible'), [])
 
 // ---- the window-state switch: what a press means --------------------------------------------
 const windowStep = buildFunction(client, 'windowStep', {})
@@ -30,66 +21,16 @@ eq('...even when the window already looks full', windowStep('open', true, false)
 eq('a hidden sidebar without a sheet only comes back', windowStep('idle', true, false), 'restore')
 eq('a plain press opens the sheet', windowStep('idle', false, false), 'open')
 
-// ---- a workflow file is read through its own source's format --------------------------------
-const calls = []
-const graphFromText = buildFunction(client, 'graphFromText', {
-  adapters: [
-    { id: 'mixed', parse: () => { calls.push('mixed'); return { nodes: [{ type: 'fromMixed' }], links: [] } } },
-    { id: 'comfyui', parse: () => { calls.push('comfyui'); return { nodes: [{ type: 'fromComfy' }], links: [] } } },
-  ],
-  adapterContext: () => ({}),
-  normalizeGraph: (graph) => ({ nodes: graph.nodes ?? [], links: graph.links ?? [], extra: graph.extra }),
-})
-
-const comfyFile = JSON.stringify({ last_node_id: 3, nodes: [{ id: 1, type: 'KSampler' }], links: [] })
-calls.length = 0
-eq('a source reads through its own adapter', graphFromText(comfyFile, 'comfyui', 'comfyui').nodes.map((n) => n.type), ['fromComfy'])
-eq('...and consults only its own', calls, ['comfyui'])
-calls.length = 0
-eq('the local reader never tries another extension\'s format', graphFromText(comfyFile, 'local', 'local').nodes.length, 0)
-eq('...because it consulted no adapter at all', calls, [])
-eq('the canvas\' own document format is readable everywhere',
-  graphFromText(JSON.stringify({
-    format: 'node-canvas-workflow',
-    version: 4,
-    name: 'demo',
-    home: 'local',
-    graph: { nodes: [{ id: 'a', type: 'Local' }], links: [] },
-  }), 'local', 'local').nodes.map((n) => n.type), ['Local'])
-
-// ---- stopping a service unloads the shapes it produced --------------------------------------
-const KEY = 'dsh.node-canvas.remotePacks.v2'
-function runDrop(packs, stored, target) {
-  const holder = { packs }
-  const data = new Map()
-  if (stored !== undefined) data.set(KEY, JSON.stringify(stored))
-  const localStorage = {
-    getItem: (key) => (data.has(key) ? data.get(key) : null),
-    setItem: (key, value) => data.set(key, String(value)),
-    removeItem: (key) => data.delete(key),
-  }
-  const setPacks = (updater) => {
-    holder.packs = typeof updater === 'function' ? updater(holder.packs) : updater
-  }
-  return new Function('holder', 'setPacks', 'localStorage', 'REMOTE_PACK_KEY', 'target',
-    'let packsCache = holder.packs\n' + grabFunction(client, 'dropBackendPacks')
-    + '\ndropBackendPacks(target)\n'
-    + 'return { cache: packsCache, packs: holder.packs, stored: localStorage.getItem(REMOTE_PACK_KEY) }')(
-    holder, setPacks, localStorage, KEY, target,
-  )
-}
-
-const comfy = { id: 'a', remote: 'comfyui', nodes: [1] }
-const host_pack = { id: 'c', nodes: [2] }
-const dropped = runDrop([comfy, host_pack], [comfy], 'comfyui')
-eq('stopping a service empties its shapes from the library', dropped.packs, [host_pack])
-eq('...and from the copy graphs hydrate from', dropped.cache, [host_pack])
-eq('...and its saved cache', dropped.stored, null)
+// Extensions can convert documents, without owning a workflow or dispatching it to a backend.
+const importer = grabFunction(client,'localImporter')
+ok('native networks skip format adapters', importer.includes("parsed?.format !== 'canvas-wire'"))
+ok('an adapter returns a validated network', importer.includes('await adapter.parse(') && importer.includes('await convertWire({ document })'))
+ok('the designer uses a single store and never restores cached backend packs', !/loadRemotePacks|loadSourceWorkflows|sourceOfHome|runBackendWorkflow/.test(client))
 
 // ---- what a node view is handed -------------------------------------------------------------
 const viewStart = client.indexOf('function renderNodeView')
 const viewBody = client.slice(viewStart, viewStart + 900)
-for (const name of ['node', 'React', 'helpers', 'setWidget', 'getWidget', 'notify']) {
+for (const name of ['node', 'skin', 'React', 'helpers', 'setWidget', 'getWidget', 'notify']) {
   ok('a node view is handed ' + name, new RegExp('(^|[\\s{,])' + name + '[:,]', 'm').test(viewBody))
 }
 
@@ -110,15 +51,15 @@ ok('a workflow is written to a staging name first', /\.new-/.test(writeWorkflow)
 ok('...and renamed over the target', writeWorkflow.includes('rename(staged, target)'))
 
 // ---- an extension is told when the canvas is done with it ---------------------------------
-ok('the host passes an api version', host.includes('apiVersion: 1'))
-ok('the client passes one too', client.includes('apiVersion: 1'))
+ok('the host passes an api version', host.includes('apiVersion: 2'))
+ok('the client passes one too', client.includes('apiVersion: 2'))
 ok('a replaced host module is disposed first',
   host.includes('disposeExtensionHost(extension.id, { invalidate: false })'))
 ok('...without invalidating the load that owns the replacement',
   host.includes('const invalidate = options?.invalidate !== false'))
-const removeExtensionHost = grabFunction(host, 'removeExtension')
-ok('a removed host module is disposed', removeExtensionHost.includes('disposeExtensionHost(id)'))
-ok('a setup return value becomes a disposer', host.includes('dispose = returned') && client.includes('disposers.push(returned)'))
+const removeExtensionHost = grabFunction(host, 'invalidateExtension')
+ok('a removed host module is disposed', removeExtensionHost.includes('disposeExtensionHost(id)') && /await unregisterExtension\(id\)\s+await invalidateExtension\(id\)/.test(host))
+ok('a setup return value becomes a disposer', host.includes('dispose = returned') && client.includes('cleanup.push(returned)'))
 ok('the client runs its disposers on unmount', client.includes('void disposeExtensionList(disposers)'))
 
 // ---- a crashed panel explains itself instead of going blank -------------------------------
@@ -135,9 +76,15 @@ ok('the node does not start a gesture from a view either',
   /pressInView\(event\)\) return\n        event\.stopPropagation\(\)/.test(client))
 
 // ---- the kernel owns a general settings section, with the language in it -----------------
-ok('a general section exists before the extensions', client.includes("const CORE_SECTION = 'core'")
-  && client.includes('return [coreSection(), ...own]'))
-ok('...and it does not ask the host for values', client.includes('if (section === null || section.core === true) return undefined'))
+const sectionScope = { CORE_SECTION:'/general', EXTENSIONS_SECTION:'/extensions', tr:key=>key,
+  extensions:[{id:'core',enabled:false,settings:[]},{id:'another',settings:[{key:'path'}]},{id:'old',retired:true}] }
+sectionScope.coreSection = buildFunction(client, 'coreSection', sectionScope)
+const sections = buildFunction(client, 'settingsSections', sectionScope)()
+eq('general settings first, then tools and each current extension once', sections.map(item=>item.id), ['/general','/extensions','core','another'])
+const fieldExpression = client.match(/const fieldOwner = (.+)/)[1]
+const ownerFor = new Function('settingsSectionItem', 'return ' + fieldExpression)
+eq('only declared fields request values from the host', sections.map(ownerFor), [null,null,null,'another'])
+ok('an empty section skips the host read', client.includes('if (!fieldOwner) return undefined'))
 ok('it offers a language choice', client.includes("h('option', { key: 'zh', value: 'zh-CN' }")
   && client.includes("h('option', { key: 'en', value: 'en' }"))
 ok('the choice is remembered', client.includes("const LANGUAGE_KEY = 'dsh.node-canvas.language'"))
@@ -197,7 +144,7 @@ function missingProps(source, header) {
   return [...missing].sort()
 }
 
-eq('the source list is handed every helper it calls', missingProps(client, 'function SourceList(props)'), [])
+ok('no source ownership gates or execution backend registration', !/registerSource:|registerBackend:|rejectMixedNode|documentAllowsMixed/.test(client))
 eq('the workflow list is handed every helper it calls',
   missingProps(client, 'function WorkflowList(props)'), [])
 
@@ -213,7 +160,7 @@ ok('...letting node: builtins through and rejecting the rest',
 
 // ---- the execution model is stated, not implied ------------------------------------------
 ok('run-start records the isolation mode', executor.includes('isolation: this.usesIsolation()'))
-ok('the host announces isolation at startup', host.includes('node programs run in isolated processes'))
+ok('local runs use a saved network and never a submitted execution plan', host.includes('networks.start(localWorkflows, body)') && !host.includes('executor.start('))
 
 // ---- a pinned node has an explicit way back to its pack ------------------------------------
 ok('the node menu offers a refresh', client.includes("tr('menu.refresh')"))

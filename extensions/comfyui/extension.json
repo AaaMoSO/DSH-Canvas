@@ -80,15 +80,6 @@
       "validate": {
         "min": 1000
       }
-    },
-    {
-      "key": "stopExternal",
-      "type": "boolean",
-      "label": {
-        "en": "Stop services this extension started",
-        "zh": "停止由本拓展启动的服务"
-      },
-      "default": true
     }
   ]
 }

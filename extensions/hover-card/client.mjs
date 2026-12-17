@@ -3,12 +3,14 @@
  * that opens to the left of the icon.
  *
  * The canvas only decides *where* the card goes; this module draws it. Text runs on one line of
- * at most ten characters and scrolls sideways when it is longer, so a long name never widens the
- * card.
+ * at most fifteen characters and scrolls sideways when it is longer, so a long name never widens
+ * the card. The card follows the Assets look: theme layers and shadows, a 12px radius, and a
+ * 14/13px title/body scale (12px stays the smallest tier in the node views of this plugin).
  */
 
 const STYLE_ID = 'nc-extension-hover-card-style'
 const VISIBLE_CHARS = 15
+const SHADOW = '0 6px 26px color-mix(in srgb, var(--dsw-alias-label-primary) 14%, transparent)'
 
 /** Keyframes cannot be expressed inline, so they go into one global style element. */
 function ensureStyle() {
@@ -24,18 +26,15 @@ function ensureStyle() {
   animation: nc-hover-card-scroll var(--nc-hover-card-duration, 6s) linear infinite alternate;
 }
 `
-  // `setup` runs again on reload and on reorder; rewrite the rules instead of leaving stale ones.
-  let style = document.getElementById(STYLE_ID)
-  if (style === null) {
-    style = document.createElement('style')
-    style.id = STYLE_ID
-    document.head.appendChild(style)
-  }
+  // Each setup owns its sheet, including when two extension loads overlap.
+  const style = document.createElement('style')
+  style.dataset.extensionStyle = STYLE_ID
   style.textContent = css
+  document.head.appendChild(style)
+  return () => style.remove()
 }
 
 export function setup(api) {
-  ensureStyle()
   api.registerExtensionHover({
     id: 'hover-card',
     render({ extension, iconUrl, React }) {
@@ -43,11 +42,11 @@ export function setup(api) {
       const name = String(extension.name ?? extension.id)
       const description = typeof extension.description === 'string' ? extension.description : ''
 
-      const line = (key, text, color, weight) => h('div', {
+      const line = (key, text, color, weight, fontSize, lineHeight) => h('div', {
         key,
         className: 'nc-hover-card-line',
         'data-scroll': text.length > VISIBLE_CHARS ? 'true' : 'false',
-        style: { width: VISIBLE_CHARS + 'ch', fontSize: '11px', fontWeight: weight, color, lineHeight: '15px' },
+        style: { width: VISIBLE_CHARS + 'ch', fontSize, fontWeight: weight, color, lineHeight },
       }, h('span', {
         // Longer text scrolls slower, so the speed stays readable.
         style: { '--nc-hover-card-duration': Math.max(3, Math.min(16, text.length * 0.45)).toFixed(1) + 's' },
@@ -78,7 +77,7 @@ export function setup(api) {
               flex: 'none',
               borderRadius: '6px',
               background: 'var(--dsw-alias-bg-layer-2)',
-              border: '1px solid var(--dsw-alias-border-l2)',
+              border: '1px solid var(--dsw-alias-border-l1)',
             },
           })
 
@@ -89,10 +88,10 @@ export function setup(api) {
           gap: '8px',
           padding: '8px',
           boxSizing: 'border-box',
-          background: 'var(--dsw-alias-bg-overlay)',
-          border: '1px solid var(--dsw-alias-border-l2)',
-          borderRadius: '9px',
-          boxShadow: '0 8px 26px rgba(0, 0, 0, 0.24)',
+          background: 'var(--dsw-alias-bg-layer-1)',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          borderRadius: '12px',
+          boxShadow: SHADOW,
         },
       }, [
         icon,
@@ -100,10 +99,11 @@ export function setup(api) {
           key: 'text',
           style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 },
         }, [
-          line('name', name, 'var(--dsw-alias-label-primary)', '500'),
-          description === '' ? null : line('desc', description, 'var(--dsw-alias-label-tertiary)', '400'),
+          line('name', name, 'var(--dsw-alias-label-primary)', '600', '14px', '18px'),
+          description === '' ? null : line('desc', description, 'var(--dsw-alias-label-secondary)', '400', '13px', '18px'),
         ]),
       ])
     },
   })
+  return ensureStyle()
 }

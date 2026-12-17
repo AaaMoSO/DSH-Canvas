@@ -1,8 +1,8 @@
 {
   "name": "@local/node-canvas",
-  "version": "1.4.3",
+  "version": "1.8.0",
   "private": true,
-  "description": "An infinite node canvas in the sidebar: create nodes, wire ports, arrange a graph.",
+  "description": "DSH Canvas — visual design for independent programs with bidirectional endpoints.",
   "type": "module",
   "engines": {
     "node": ">=20.3"
@@ -11,18 +11,36 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./wire": "./wire.js",
+    "./runtime": "./wire-runtime.js"
   },
   "files": [
+    "wire-kit.mjs",
+    "wire-views.mjs",
+    "wire-packs/studio/*",
+    "wire*.js",
+    "wire-packs/basic/pack.json",
+    "wire-packs/basic/program.mjs",
+    "wire-examples/*.json",
+    "WIRE.md",
+    "EXTENSIONS.md",
     "index.js",
     "client.js",
-    "executor.js",
-    "node-process.js",
+    "workflow-storage.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "packs/**",
-    "extensions/**"
+    "extensions/*/extension.json",
+    "extensions/dsh-assets/pack.json",
+    "extensions/dsh-agents/pack.json",
+    "extensions/dsh-assets/nodes/*.mjs",
+    "extensions/*/*.mjs",
+    "extensions/*/tools/*.mjs",
+    "extensions/*/icon.*",
+    "extensions/*/settings.example.json",
+    "extensions/*/README.md",
+    "config.example.json"
   ],
   "dsh": {
     "bundle": {
@@ -38,6 +56,7 @@
     }
   },
   "scripts": {
-    "test": "node test/run.cjs"
+    "test": "node test/run.cjs",
+    "test:wire": "node --test test/wire*.test.mjs"
   }
 }

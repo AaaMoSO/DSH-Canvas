@@ -6,7 +6,7 @@ const { spawnSync } = require('node:child_process')
 
 const here = __dirname
 const files = fs.readdirSync(here)
-  .filter((name) => name.endsWith('.test.cjs'))
+  .filter((name) => name.endsWith('.test.cjs') || name.endsWith('.test.mjs'))
   .sort()
 
 if (files.length === 0) {

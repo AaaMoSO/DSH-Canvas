@@ -3,6 +3,7 @@
 *.log
 extensions.json
 config.json
+extensions/.installed/
 extensions/comfyui/settings.json
 extensions/comfyui/service.json
 .DS_Store
@@ -12,8 +13,39 @@ Thumbs.db
 # packs they add. The packs that ship with the plugin stay tracked, so a clone still has a
 # node library; anything added beside them is ignored.
 workflows/
+wire-workflows/
 inbox/
-packs/
+packs/*
+!packs/流程控制/
+packs/流程控制/*
+!packs/流程控制/pack.json
+!packs/流程控制/README.md
+!packs/流程控制/nodes/
+packs/流程控制/nodes/*
+!packs/流程控制/nodes/*.mjs
+!packs/agent调用测试/
+packs/agent调用测试/*
+!packs/agent调用测试/pack.json
+!packs/agent调用测试/README.md
+!packs/agent调用测试/nodes/
+packs/agent调用测试/nodes/*
+!packs/agent调用测试/nodes/*.mjs
+!packs/comfyui-sdcpp/
+packs/comfyui-sdcpp/*
+!packs/comfyui-sdcpp/pack.json
+!packs/comfyui-sdcpp/README.md
+!packs/comfyui-sdcpp/nodes/
+packs/comfyui-sdcpp/nodes/*
+!packs/comfyui-sdcpp/nodes/*.mjs
+!packs/comfyui-core/
+packs/comfyui-core/*
+!packs/comfyui-core/pack.json
+!packs/comfyui-core/README.md
+!packs/comfyui-core/nodes/
+packs/comfyui-core/nodes/*
+!packs/comfyui-core/nodes/*.mjs
+!packs/comfyui-sdcpp/options.json
+!packs/流程控制/示例工作流.json
 
 # The mixed source's sandbox belongs to its extension and is user data.
 extensions/mixed/workflows/

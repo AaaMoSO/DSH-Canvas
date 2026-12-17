@@ -27,12 +27,13 @@ extensions/<id>/
 ```js
 export function setup(api) {
   api.registerWorkflowFormat({ id, name, parse(raw, ctx), serialize(graph, ctx) })
+  api.nodes.register({ type, pack?, skin?, menu? })
   api.registerNodeView({
     type, width?, height?,
     render({ node, React, setWidget, getWidget, notify, helpers }),
     onFiles?(paths, { node, setWidget, getWidget, notify })
   })
-  api.registerNodeMenu({ label, when?(node), run(node, helpers) })
+  api.registerNodeMenu({ label, when?(node), run(node, helpers) }) // 全局兼容菜单
   api.registerToolbarAction({ id, title, icon?, label?, run(helpers) })
   api.registerPanel({ id, title, width?, render({ React, helpers, close, notify }) })
   api.registerExtensionHover({ render({ extension, React, iconUrl }) })
@@ -105,7 +106,7 @@ export function setup(api) {
 那一次加载作废，迟到的模块不会被注册或缓存。插件卸载开始之后才发起的加载会直接被拒绝；所有调用
 方（包括发起加载的那一个）在拿到结果前都会复核代次，不会拿到已经销毁的 entry。
 
-`api.apiVersion` 是契约版本（当前 `1`）。通过它可以判断某个能力是否可用，而不是猜。
+`api.apiVersion` 是契约版本（当前 `2`）。通过它可以判断某个能力是否可用，而不是猜。
 
 节点视图可以声明 `width` / `height` 请求更大的节点盒子。`onFiles(paths, context)` 接收一次
 文件拖放已经转换好的宿主路径列表，每项形如 `{ path, name, bytes }`，`path` 一定是绝对路径：

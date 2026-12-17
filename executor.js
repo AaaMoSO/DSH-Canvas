@@ -41,46 +41,66 @@ export function isLink(value) {
 
 export class ExecutionError extends Error {}
 
-/**
- * One GPU-wide resource (the sd-server process, its loaded models, the output folder) can only
- * serve one workflow at a time. Runs queue on this lock instead of swapping the model under each
- * other, which is what made parallel workflows contaminate one another.
- */
-class RunLock {
-  constructor() {
-    this.queue = []
-    this.heldBy = null
-  }
+import { SKIP, FLOW_PACK, FLOW_TYPES, controlType, shouldSkip, runControl } from './flow-runtime.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { readFileSync } from 'node:fs'
+import { rename, writeFile } from 'node:fs/promises'
 
-  acquire(owner, signal) {
-    if (this.heldBy === owner) return Promise.resolve(() => {})
-    return new Promise((resolve) => {
-      const entry = { owner, signal, resolve, release: null }
-      this.queue.push(entry)
-      if (signal !== undefined) {
-        const abort = () => {
-          const index = this.queue.indexOf(entry)
-          if (index >= 0) this.queue.splice(index, 1)
-          resolve(null)
-        }
-        if (signal.aborted === true) {
-          abort()
-          return
-        }
-        signal.addEventListener('abort', abort, { once: true })
+/** A new client names linked inputs explicitly. Old prompts keep ComfyUI tuple semantics. */
+function linked(spec, key, value) {
+  if (spec.linkInputs === undefined) return isLink(value)
+  return spec.linkInputs.includes(key)
+}
+
+// One ownership epoch can have several live handles. Waiters of the same owner must enter
+// together: the run keeps its handles until all nodes finish, including other queued waiters.
+class RunLock {
+  queue = []
+  heldBy = null
+  count = 0
+
+  acquire(owner, signal, timeoutMs) {
+    if (signal?.aborted) return Promise.resolve(null)
+    if (this.heldBy === owner) return Promise.resolve(this.handle())
+    return new Promise((resolve, reject) => {
+      const abort = () => remove(false)
+      const remove = (timedOut) => {
+        const index = this.queue.indexOf(entry)
+        if (index < 0) return
+        this.queue.splice(index, 1)
+        entry.clean()
+        if (timedOut) reject(new ExecutionError('resource wait timed out after ' + timeoutMs + 'ms'))
+        else resolve(null)
       }
+      const timer = setTimeout(() => remove(true), timeoutMs)
+      const entry = { owner, resolve, clean: () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+      } }
+      this.queue.push(entry)
+      signal?.addEventListener('abort', abort, { once: true })
       this.pump()
     })
   }
 
+  handle() {
+    this.count++
+    return once(() => {
+      if (--this.count === 0) {
+        this.heldBy = null
+        this.pump()
+      }
+    })
+  }
+
   pump() {
-    if (this.heldBy !== null || this.queue.length === 0) return
-    const next = this.queue.shift()
-    this.heldBy = next.owner
-    next.resolve(() => {
-      if (this.heldBy !== next.owner) return
-      this.heldBy = null
-      this.pump()
+    if (this.heldBy !== null || !this.queue.length) return
+    this.heldBy = this.queue[0].owner
+    this.queue = this.queue.filter((entry) => {
+      if (entry.owner !== this.heldBy) return true
+      entry.clean()
+      entry.resolve(this.handle())
+      return false
     })
   }
 }
@@ -109,6 +129,11 @@ export class Executor {
     this.maxLogEntries = 400
     // Filled in by the plugin: where the canvas' own HTTP answers.
     this.origin = ''
+    this.nodeLocks = new Map()
+    this.defaultWorkspaceRoot = this.workspaceRoot
+    this.archiveFile = path.join(this.rootDir, '.workspace', 'run-history.json')
+    this.archiveQueue = Promise.resolve()
+    this.restoreArchive()
   }
 
   /** Machine settings for node programs: `node-canvas/config.json`, re-read on every run. */
@@ -122,6 +147,7 @@ export class Executor {
     } catch {
       this.config = {}
     }
+    this.workspaceRoot = this.defaultWorkspaceRoot
     if (typeof this.config.workspaceRoot === 'string' && this.config.workspaceRoot !== '') {
       this.workspaceRoot = this.config.workspaceRoot
     }
@@ -205,6 +231,7 @@ export class Executor {
     await this.refresh()
     return [...this.programs.values()]
       .map((entry) => ({ type: entry.type, pack: entry.pack }))
+      .concat([...FLOW_TYPES].map(type => ({ type, pack: FLOW_PACK })))
       .sort((left, right) => left.type.localeCompare(right.type))
   }
 
@@ -275,6 +302,12 @@ export class Executor {
     const run = {
       id: randomUUID(),
       workflow: typeof options?.workflow === 'string' && options.workflow !== '' ? options.workflow : null,
+      home: typeof options?.home === 'string' && options.home ? options.home : 'local',
+      workflowRevision: options?.revision ?? null,
+      fingerprint: createHash('sha256').update(JSON.stringify(prompt)).digest('hex'),
+      reviews: new Map(), pauseGate: null, wake: null,
+      revision: 0, nodes: new Map(), active: new Map(), variables: new Map(), flowBudget: 10000,
+      config: this.config, parallel: this.parallelism(), isolation: this.usesIsolation(),
       status: 'running',
       error: null,
       startedAt: Date.now(),
@@ -288,6 +321,7 @@ export class Executor {
     }
     this.runs.set(run.id, run)
     this.prune()
+    this.saveArchive()
     void this.execute(run, prompt)
     return run.id
   }
@@ -296,7 +330,7 @@ export class Executor {
   prune() {
     if (this.runs.size <= 60) return
     const finished = [...this.runs.values()]
-      .filter((run) => run.status !== 'running')
+      .filter((run) => run.status !== 'running' && !run.cleaning)
       .sort((left, right) => left.startedAt - right.startedAt)
     for (const run of finished) {
       if (this.runs.size <= 60) break
@@ -304,42 +338,125 @@ export class Executor {
     }
   }
 
-  /** Every known run, newest first — what the workflow dots are driven by. */
-  list() {
-    return [...this.runs.values()]
-      .sort((left, right) => right.startedAt - left.startedAt)
-      .slice(0, 60)
-      .map((run) => ({
-        id: run.id,
-        workflow: run.workflow,
-        status: run.status,
-        error: run.error,
-        startedAt: run.startedAt,
-        finishedAt: run.finishedAt,
-        current: run.current ?? null,
+  // Persist only compact metadata. Inputs, node output texts and live contexts stay in memory.
+  restoreArchive() {
+    let rows
+    try { rows = JSON.parse(readFileSync(this.archiveFile, 'utf8')) } catch { return }
+    if (!Array.isArray(rows)) return
+    for (const row of rows.slice(0, 60)) {
+      if (!row || typeof row.id !== 'string' || !Number.isFinite(row.startedAt)) continue
+      const interrupted = row.status === 'running'
+      this.runs.set(row.id, { ...row, archived: true, nodes: new Map(), active: new Map(),
+        display: new Map(), log: [], cleaning: false, cancelRequested: false,
+        ...(interrupted ? { status: 'error', error: 'Host restarted before completion', finishedAt: Date.now() } : {}) })
+    }
+  }
+
+  saveArchive() {
+    if (this.archivePending) return
+    this.archivePending = true
+    this.archiveQueue = this.archiveQueue.then(async () => {
+      this.archivePending = false
+      const rows = this.list().slice(0, 60).map(({active, current, error, ...row}) => ({
+        ...row, error: row.status === 'error' ? 'Archived failure' : null,
       }))
+      const tmp = this.archiveFile + '.' + randomUUID() + '.tmp'
+      await mkdir(path.dirname(this.archiveFile), { recursive: true })
+      try {
+        await writeFile(tmp, JSON.stringify(rows), 'utf8')
+        await rename(tmp, this.archiveFile)
+      } finally {
+        await rm(tmp, { force: true }).catch(() => {})
+      }
+    }).catch((error) => { this.archiveError = error.message })
+  }
+
+  summary(run) {
+    const active = [...run.active.values()]
+    return { id: run.id, workflow: run.workflow, home: run.home, workflowRevision: run.workflowRevision,
+      fingerprint: run.fingerprint, revision: run.revision, status: run.status, error: run.error,
+      startedAt: run.startedAt, finishedAt: run.finishedAt, archived: run.archived === true,
+      paused: run.status === 'running' && !!run.pauseGate,
+      cancelling: !!run.cancelRequested && (run.status === 'running' || !!run.cleaning), cleaning: !!run.cleaning,
+      current: active.findLast(item => item.status === 'running') ?? active.at(-1) ?? null, active }
+  }
+
+  list() {
+    return [...this.runs.values()].reverse().sort((a,b) => b.startedAt - a.startedAt).map(run => this.summary(run))
   }
 
   state(id) {
     const run = this.runs.get(id)
-    if (run === undefined) return null
-    return {
-      id: run.id,
-      workflow: run.workflow,
-      status: run.status,
-      error: run.error,
-      startedAt: run.startedAt,
-      finishedAt: run.finishedAt,
-      current: run.current ?? null,
-      log: run.log,
-      inputs: Object.fromEntries(run.display),
-    }
+    if (!run) return null
+    return { ...this.summary(run), nodes: Object.fromEntries(run.nodes), log: run.log,
+      inputs: Object.fromEntries(run.display), archiveError: this.archiveError ?? null }
+  }
+
+  mark(run, spec, id, status, info = {}) {
+    if (run.status !== 'running') return
+    const node = spec.canvasId || id
+    const previous = run.nodes.get(node)
+    const record = { ...previous, node, classType: spec.class_type, status, ...info }
+    if (status === 'running') record.startedAt ??= Date.now()
+    if (['done','error','cancelled','skipped'].includes(status)) {
+      record.finishedAt = Date.now()
+      run.active.delete(node)
+    } else if (status !== 'pending') run.active.set(node, record)
+    run.nodes.set(node, record)
+    run.revision++
+  }
+
+  pause(id) {
+    const run = this.runs.get(id)
+    if (run?.status !== 'running' || run.abort.signal.aborted || run.pauseGate) return false
+    run.pauseGate = new Promise(resolve => { run.wake = resolve })
+    this.note(run, {type: 'run-paused', at: Date.now()})
+    return true
+  }
+
+  resume(id) {
+    const run = this.runs.get(id)
+    if (run?.status !== 'running' || run.abort.signal.aborted || !run.pauseGate) return false
+    run.wake()
+    run.wake = run.pauseGate = null
+    this.note(run, {type: 'run-resumed', at: Date.now()})
+    return true
+  }
+
+  review(id, canvasId, accepted) {
+    const run = this.runs.get(id)
+    if (run?.status !== 'running' || run.abort.signal.aborted || typeof accepted !== 'boolean') return false
+    const decide = run.reviews.get(canvasId)
+    if (!decide) return false
+    this.note(run, {type: 'review-decision', canvasId, accepted, at: Date.now()})
+    decide(accepted)
+    return true
+  }
+
+  waitForReview(run, spec, id, inputs) {
+    if (!Object.hasOwn(inputs, 'value')) throw new ExecutionError('missing input value')
+    const canvasId = spec.canvasId || id
+    const message = String(inputs.message ?? '请确认是否继续运行。')
+    this.mark(run, spec, id, 'waiting_user', {message})
+    this.note(run, {type: 'review-requested', node: id, canvasId, at: Date.now()})
+    return new Promise((resolve, reject) => {
+      const decide = accepted => {
+        run.reviews.delete(canvasId)
+        run.abort.signal.removeEventListener('abort', cancel)
+        if (accepted) resolve([inputs.value])
+        else reject(new ExecutionError(run.abort.signal.aborted ? 'cancelled' : '人工审核已拒绝'))
+      }
+      const cancel = () => decide(false)
+      run.reviews.set(canvasId, decide)
+      run.abort.signal.addEventListener('abort', cancel, {once:true})
+    })
   }
 
   cancel(id) {
     const run = this.runs.get(id)
-    if (run === undefined) return false
+    if (!run || run.status !== 'running') return false
     run.cancelRequested = true
+    run.revision++
     run.abort.abort()
     return true
   }
@@ -354,6 +471,8 @@ export class Executor {
   }
 
   note(run, entry) {
+    if (run.status !== 'running' && !entry.type.startsWith('run-')) return
+    run.revision++
     run.log.push(entry)
     if (run.log.length > this.maxLogEntries) run.log.splice(0, run.log.length - this.maxLogEntries)
   }
@@ -365,20 +484,52 @@ export class Executor {
       lock = new RunLock()
       this.locks.set(name, lock)
     }
-    return lock.acquire(run.id, signal)
+    // Detect a cycle between runs even when each is waiting for a different resource.
+    const waiting = [lock.heldBy]
+    const seen = new Set()
+    while (waiting.length && lock.heldBy !== run.id) {
+      const owner = waiting.pop()
+      if (owner === null || seen.has(owner)) continue
+      if (owner === run.id) throw new ExecutionError('resource deadlock on ' + name)
+      seen.add(owner)
+      for (const other of this.locks.values()) {
+        if (other.queue.some(entry => entry.owner === owner)) waiting.push(other.heldBy)
+      }
+    }
+    return lock.acquire(run.id, signal, this.lockTimeout(run))
   }
 
   /**
    * Queue exclusive nodes of one resource inside a run. The run already holds the resource lease
    * across runs, so this second lock only keeps its own nodes from overlapping.
    */
-  async enterExclusive(resource, owner, signal) {
+  lockTimeout(run) {
+    const ms = run?.config?.resourceTimeoutMs
+    return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 3600000) : 1800000
+  }
+
+  async enterExclusive(resource, owner, signal, run) {
     let lock = this.inside.get(resource)
     if (lock === undefined) {
       lock = new RunLock()
       this.inside.set(resource, lock)
     }
-    return lock.acquire(owner, signal)
+    return lock.acquire(owner, signal, this.lockTimeout(run))
+  }
+
+  async lockNode(name, run, id, signal) {
+    const key = String(name)
+    let lock = this.nodeLocks.get(key)
+    if (!lock) this.nodeLocks.set(key, lock = new RunLock())
+    const spec = run.prompt[id]
+    this.mark(run, spec, id, 'waiting_resource', { resource: key })
+    const release = await lock.acquire(run.id + '\0' + id, signal, this.lockTimeout(run))
+    if (!release) return null
+    this.mark(run, spec, id, 'running')
+    return once(() => {
+      release()
+      if (!lock.heldBy && this.nodeLocks.get(key) === lock) this.nodeLocks.delete(key)
+    })
   }
 
   /** How many nodes may run at once; the old one-at-a-time behaviour is the safe default. */
@@ -405,199 +556,156 @@ export class Executor {
       // A read-only location only costs the nodes that use it.
     }
     try {
+      run.prompt = prompt
       const order = executionOrder(prompt)
-      // Which execution model this run uses, and how many nodes may overlap: both are answers to
-      // "why did this run behave differently than the last one" and belong in its own log.
-      this.note(run, {
-        type: 'run-start',
-        nodes: order.length,
-        isolation: this.usesIsolation() ? 'process' : 'in-process',
-        parallel: this.parallelism(),
-        at: Date.now(),
-      })
+      const limit = run.parallel
+      this.note(run, { type: 'run-start', nodes: order.length, isolation: run.isolation ? 'process' : 'in-process',
+        parallel: limit, at: Date.now() })
       const values = new Map()
-      // What each node waits for. The order above already guarantees a node comes after its
-      // dependencies in the list, which keeps the start order stable when several are ready.
       const dependencies = new Map()
       for (const id of order) {
-        const set = new Set()
-        for (const value of Object.values(prompt[id].inputs ?? {})) {
-          if (isLink(value) === true) set.add(value[0])
-        }
-        dependencies.set(id, set)
+        const spec = prompt[id]
+        if (run.nodes.has(spec.canvasId || id)) throw new ExecutionError('duplicate canvas id ' + (spec.canvasId || id))
+        this.mark(run, spec, id, 'pending')
+        dependencies.set(id, Object.entries(spec.inputs ?? {}).filter(([key, v]) => linked(spec, key, v)).map(([, v]) => v[0]))
       }
-      const limit = this.parallelism()
       const waiting = order.slice()
       const tasks = new Map()
-      const failures = []
-      const abortPromise = new Promise((resolve) => {
-        if (run.abort.signal.aborted === true) {
-          resolve(undefined)
-          return
-        }
-        run.abort.signal.addEventListener('abort', () => resolve(undefined), { once: true })
+      let failure = null
+      const abort = new Promise(resolve => {
+        if (run.abort.signal.aborted) resolve(null)
+        else run.abort.signal.addEventListener('abort', () => resolve(null), { once: true })
       })
-
-      const startNode = (id) => {
-        const task = this.runNode(run, prompt, id, values).then(
-          () => {
-            tasks.delete(id)
-            return null
-          },
-          (error) => {
-            tasks.delete(id)
-            return error
-          },
-        )
-        tasks.set(id, task)
-      }
-
-      while (waiting.length > 0 || tasks.size > 0) {
-        if (run.abort.signal.aborted === true && failures.length === 0) {
-          failures.push(new ExecutionError('cancelled'))
+      while (waiting.length || tasks.size) {
+        if (run.abort.signal.aborted) throw new ExecutionError('cancelled')
+        if (run.pauseGate && !tasks.size) {
+          await Promise.race([run.pauseGate, abort])
+          continue
         }
-        // Independent branches go together; nothing new starts once something failed.
-        if (failures.length === 0) {
-          let index = 0
-          while (index < waiting.length && tasks.size < limit) {
-            const id = waiting[index]
-            let ready = true
-            for (const dependency of dependencies.get(id)) {
-              if (values.has(dependency) !== true) {
-                ready = false
-                break
-              }
-            }
-            if (ready !== true) {
-              index += 1
-              continue
-            }
-            waiting.splice(index, 1)
-            startNode(id)
-          }
+        for (let i = 0; !run.pauseGate && !run.reviews.size && i < waiting.length && tasks.size < limit;) {
+          const id = waiting[i]
+          if (!dependencies.get(id).every(dep => values.has(dep))) { i++; continue }
+          waiting.splice(i, 1)
+          // Keep settled tasks until consumed, including failures alongside a successful branch.
+          tasks.set(id, this.runNode(run, prompt, id, values).then(outputs => ({id, outputs}), error => {
+            failure ??= { id, error }
+            return failure
+          }))
         }
-        if (tasks.size === 0) break
-        // Wake on the first node that settles, or as soon as the run is cancelled: a program that
-        // ignores the signal must not make cancelling wait for it.
-        const settled = await Promise.race([...tasks.values(), abortPromise])
-        if (settled !== undefined && settled !== null) failures.push(settled)
-        if (run.abort.signal.aborted === true) {
-          // Leave the in-flight nodes to finish on their own; their results are not used.
-          tasks.clear()
-          break
-        }
+        if (!tasks.size) throw new ExecutionError('no runnable nodes')
+        const gate = run.pauseGate
+        const task = await Promise.race([...tasks.values(), abort, ...(gate ? [gate] : [])])
+        if (gate && task === undefined) continue
+        if (!task || run.abort.signal.aborted) throw new ExecutionError('cancelled')
+        if (failure) throw failure.error
+        tasks.delete(task.id)
+        values.set(task.id, task.outputs)
       }
-      // Leaving the loop on an abort must still end the run as cancelled.
-      if (run.abort.signal.aborted === true && failures.length === 0) {
-        failures.push(new ExecutionError('cancelled'))
-      }
-      if (failures.length > 0) throw failures[0]
-      run.current = null
       run.status = 'done'
-      run.finishedAt = Date.now()
-      this.note(run, { type: 'run-done', at: Date.now() })
     } catch (error) {
-      // A cancelled run is not a failure: it stops because someone asked it to.
-      if (run.cancelRequested === true) {
-        run.status = 'cancelled'
-        run.error = null
-        run.finishedAt = Date.now()
-        this.note(run, { type: 'run-cancelled', at: Date.now() })
-        return
+      run.abort.abort()
+      for (const [id, spec] of Object.entries(prompt)) {
+        const state = run.nodes.get(spec?.canvasId || id)
+        if (state && !state.finishedAt) this.mark(run, spec, id, state.status === 'pending' ? 'skipped' : 'cancelled')
       }
-      run.status = 'error'
-      run.error = error instanceof Error ? error.message : String(error)
-      run.finishedAt = Date.now()
-      this.note(run, { type: 'run-error', message: run.error, at: Date.now() })
+      run.status = run.cancelRequested ? 'cancelled' : 'error'
+      run.error = run.cancelRequested ? null : String(error?.message ?? error)
     } finally {
-      run.current = null
-      // A timed-out or cancelled program may still be alive. Its leases and workspace stay held
-      // until the underlying promise settles, so the next run cannot use the resource beside it.
-      const finalizers = run.finalizers.splice(0)
-      await Promise.allSettled(finalizers.map((release) => Promise.resolve().then(release)))
+      run.wake?.()
+      run.wake = run.pauseGate = null
+      run.finishedAt = Date.now()
+      run.cleaning = true
+      this.note(run, { type: 'run-' + run.status, message: run.error, at: run.finishedAt })
+      // A cancelled program may ignore its signal. Never release the lease or remove scratch files
+      // until real settlement. Expose cleaning separately so stop stays responsive to the user.
+      while (run.finalizers.length) {
+        await Promise.allSettled(run.finalizers.splice(0).map(fn => Promise.resolve().then(fn)))
+      }
       await rm(run.workspace, { recursive: true, force: true }).catch(() => {})
+      run.cleaning = false
+      run.variables.clear()
+      run.prompt = null
+      run.revision++
+      this.prune()
+      this.saveArchive()
     }
   }
 
-  /** One node: resolve its inputs, take its lease, run its program, record what it returned. */
   async runNode(run, prompt, id, values) {
     const spec = prompt[id]
-    const inputs = {}
-    for (const [name, value] of Object.entries(spec.inputs ?? {})) {
-      if (isLink(value) !== true) {
-        inputs[name] = value
-        continue
+    const type = controlType(spec)
+    const inputs = Object.create(null)
+    try {
+      for (const [key, value] of Object.entries(spec.inputs ?? {})) {
+        if (!linked(spec, key, value)) { inputs[key] = value; continue }
+        const source = values.get(value[0])
+        if (source === SKIP) inputs[key] = SKIP
+        else if (!source || value[1] >= source.length) throw new ExecutionError('node ' + id + ' reads unavailable slot ' + value[1] + ' of ' + value[0])
+        else inputs[key] = source[value[1]]
       }
-      const source = values.get(value[0])
-      if (source === undefined) {
-        throw new ExecutionError('node ' + id + ' reads ' + value[0] + ' before it has run')
+      run.display.set(spec.canvasId || id, displayInputsOf(inputs, spec.class_type === 'AgentReply'))
+      if (shouldSkip(type, inputs) || (type === 'NCMerge' && Object.values(inputs).every(value => value === SKIP))) {
+        this.mark(run, spec, id, 'skipped')
+        this.note(run, {type: 'node-skipped', node: id, at: Date.now()})
+        return SKIP
       }
-      if (value[1] >= source.length) {
-        throw new ExecutionError('node ' + id + ' reads slot ' + value[1] + ' of ' + value[0]
-          + ', which only returned ' + source.length)
+      const attempts = type || ['AgentCall','AgentIterate','AgentBatch','SaveImage'].includes(spec.class_type) ? 1 : spec.retry?.attempts ?? 1
+      const delayMs = spec.retry?.delayMs ?? 0
+      if (!Number.isInteger(attempts) || attempts < 1 || attempts > 4 || !Number.isInteger(delayMs) || delayMs < 0 || delayMs > 5000) {
+        throw new ExecutionError('invalid retry policy, expected 1..4 attempts and 0..5000ms')
       }
-      inputs[name] = source[value[1]]
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        run.abort.signal.throwIfAborted()
+        try {
+          const outputs = await this.runAttempt(run, spec, id, type, inputs, attempt)
+          run.abort.signal.throwIfAborted()
+          this.mark(run, spec, id, 'done')
+          this.note(run, { type: 'node-done', node: id, outputs: summarize(outputs), at: Date.now() })
+          return outputs
+        } catch (error) {
+          if (run.abort.signal.aborted || attempt === attempts || /timed out|deadlock/.test(error?.message)) throw error
+          this.mark(run, spec, id, 'retrying')
+          this.note(run, {type: 'node-retry', node: id, message: String(error), attempt, at: Date.now()})
+          await delay(delayMs, undefined, {signal: run.abort.signal})
+        }
+      }
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      this.mark(run, spec, id, run.abort.signal.aborted ? 'cancelled' : 'error', {error: message})
+      this.note(run, {type: 'node-error', node: id, message, at: Date.now()})
+      throw error
     }
-    // Views look values up by the canvas node id; a prompt may only know its own key.
-    run.display.set(
-      typeof spec.canvasId === 'string' && spec.canvasId !== '' ? spec.canvasId : id,
-      displayInputsOf(inputs),
-    )
-    this.note(run, { type: 'node-start', node: id, classType: spec.class_type, at: Date.now() })
-    // What the canvas highlights: the node graph id when the caller supplied one, otherwise
-    // the prompt key it already knows. With several nodes running this is the latest to start.
-    run.current = {
-      node: typeof spec.canvasId === 'string' && spec.canvasId !== '' ? spec.canvasId : id,
-      classType: spec.class_type,
-      startedAt: Date.now(),
-    }
+  }
+
+  async runAttempt(run, spec, id, type, inputs, attempt) {
     const nodeAbort = new AbortController()
-    const nodeSignal = AbortSignal.any([run.abort.signal, nodeAbort.signal])
-    let settleNode
-    const nodeDone = new Promise((resolve) => {
-      settleNode = once(resolve)
-    })
-    // A node that cannot run twice at once claims its resource for the whole run, so a
-    // second workflow queues instead of interleaving with it.
-    let leaveExclusive = null
-    let releaseRunLease = null
-    let execution = null
-    // Register the lease cleanup before the first await. A cancel can race lock acquisition or
-    // module loading; the run must still wait for this node's shared resources to be released.
-    run.finalizers.push(() => nodeDone.then(() => {
-      if (releaseRunLease !== null) releaseRunLease()
-    }))
+    const signal = AbortSignal.any([run.abort.signal, nodeAbort.signal])
+    let finish
+    const settled = new Promise(resolve => { finish = resolve })
+    let lease, leave, execution
+    run.finalizers.push(() => settled.then(() => lease?.()))
     try {
       if (spec.concurrency === 'exclusive') {
-        const resource = typeof spec.resource === 'string' && spec.resource !== ''
-          ? spec.resource
-          : spec.class_type
-        const release = await this.acquire(resource, run, nodeSignal)
-        if (release === null) throw new ExecutionError('cancelled')
-        releaseRunLease = once(release)
-        const leave = await this.enterExclusive(resource, run.id + '\u0000' + id, nodeSignal)
-        if (leave === null) throw new ExecutionError('cancelled')
-        leaveExclusive = once(leave)
-        // The next exclusive node in this run may start as soon as this one really stops, while
-        // the run keeps the cross-run resource lease until every node is finished.
-        nodeDone.then(() => leaveExclusive())
+        const resource = spec.resource || spec.class_type
+        this.mark(run, spec, id, 'waiting_resource', { resource, attempt })
+        lease = await this.acquire(resource, run, signal)
+        if (!lease) throw new ExecutionError('cancelled')
+        leave = await this.enterExclusive(resource, run.id + '\0' + id, signal, run)
+        if (!leave) throw new ExecutionError('cancelled')
       }
+      // An attempt can still be queued on a lease or retry delay when the user presses pause.
+      while (run.pauseGate && !signal.aborted) await run.pauseGate
+      signal.throwIfAborted()
+      this.mark(run, spec, id, 'running', {attempt})
+      this.note(run, {type: 'node-start', node: id, classType: spec.class_type, at: Date.now(), attempt})
+      if (type === 'NCReview') return await this.waitForReview(run, spec, id, inputs)
+      if (type) return await runControl(type, inputs, run, iteration => this.mark(run, spec, id, 'running', {iteration}))
       execution = await this.runProgram(run, spec, id, inputs, nodeAbort)
-      // Keep the lease until the program really stops. `execution.result` may reject on timeout
-      // while `execution.settled` is still waiting for a program that ignores its signal.
-      execution.settled.then(() => {
-        settleNode()
-      })
-      const outputs = await execution.result
-      values.set(id, outputs)
-      this.note(run, { type: 'node-done', node: id, outputs: summarize(outputs), at: Date.now() })
-      return outputs
-    } catch (error) {
-      // Failure before a program starts has no underlying work to wait for.
-      if (execution === null) {
-        settleNode()
-      }
-      throw error
+      return await execution.result
+    } finally {
+      const release = () => { leave?.(); finish() }
+      if (execution) execution.settled.then(release, release)
+      else release()
     }
   }
 
@@ -605,19 +713,19 @@ export class Executor {
   async runProgram(run, spec, id, inputs, nodeAbort) {
     const nodeSignal = AbortSignal.any([run.abort.signal, nodeAbort.signal])
     if (nodeSignal.aborted === true) throw new ExecutionError('cancelled')
-    const isolated = this.usesIsolation()
+    const isolated = run.isolation
     const program = isolated
       ? await this.programEntry(spec.class_type, spec)
       : await this.program(spec.class_type, spec)
     if (nodeSignal.aborted === true) throw new ExecutionError('cancelled')
-    const ceiling = typeof this.config.nodeTimeoutMs === 'number' && this.config.nodeTimeoutMs > 0
-      ? Math.min(Math.max(Math.trunc(this.config.nodeTimeoutMs), 1), 3_600_000)
+    const ceiling = typeof run.config.nodeTimeoutMs === 'number' && run.config.nodeTimeoutMs > 0
+      ? Math.min(Math.max(Math.trunc(run.config.nodeTimeoutMs), 1), 3_600_000)
       : 0
     if (isolated) {
       const launch = this.startIsolatedProgram(program, inputs, run, id, nodeSignal)
-      const startupTimeout = typeof this.config.nodeStartupTimeoutMs === 'number'
-        && this.config.nodeStartupTimeoutMs > 0
-        ? Math.min(Math.max(Math.trunc(this.config.nodeStartupTimeoutMs), 1), 60_000)
+      const startupTimeout = typeof run.config.nodeStartupTimeoutMs === 'number'
+        && run.config.nodeStartupTimeoutMs > 0
+        ? Math.min(Math.max(Math.trunc(run.config.nodeStartupTimeoutMs), 1), 60_000)
         : (ceiling > 0 ? Math.max(ceiling, 1000) : 5000)
       try {
         await runWithTimeout(launch.ready, startupTimeout, id, () => {
@@ -626,6 +734,7 @@ export class Executor {
         })
       } catch (error) {
         launch.terminate()
+        await launch.settled
         throw error
       }
       run.finalizers.push(() => launch.settled.then(() => launch.releaseAll()))
@@ -636,6 +745,7 @@ export class Executor {
       return { result, settled: launch.settled }
     }
     const releases = new Set()
+    const localReleases = new Set()
     let stopped = false
     const ownRelease = (release) => {
       const wrapped = once(release)
@@ -650,7 +760,14 @@ export class Executor {
       runId: run.id,
       workflow: run.workflow,
       signal: nodeSignal,
-      config: this.config,
+      home: run.home,
+      config: run.config,
+      lockNode: async (name) => {
+        const release = await this.lockNode(name, run, id, nodeSignal)
+        if (release && stopped) { release(); return null }
+        if (release) localReleases.add(release)
+        return release
+      },
       /** Scratch directory private to this run; removed when the run ends. */
       workspace: run.workspace,
       log: (message) => this.note(run, { type: 'log', node: id, message: String(message), at: Date.now() }),
@@ -674,6 +791,7 @@ export class Executor {
         nodeAbort.abort()
       },
     )
+    settled.then(() => { for (const release of localReleases) release() })
     run.finalizers.push(() => settled.then(() => {
       for (const release of releases) release()
     }))
@@ -713,6 +831,9 @@ export class Executor {
         + (error instanceof Error ? error.message : String(error)))
     }
     const locks = new Map()
+    const perNode = new Set()
+    const exited = new AbortController()
+    const lockSignal = AbortSignal.any([nodeSignal, exited.signal])
     let lockSeed = 0
     let readyDone = false
     let resultDone = false
@@ -809,10 +930,14 @@ export class Executor {
         })
         return
       }
-      if (message.type === 'rpc' && message.method === 'lock') {
+      if (message.type === 'rpc' && ['lock', 'lockNode'].includes(message.method)) {
         void (async () => {
           try {
-            const release = await this.acquire(String(message.payload?.name ?? ''), run, nodeSignal)
+            const name = String(message.payload?.name ?? '')
+            const release = message.method === 'lockNode'
+              ? await this.lockNode(name, run, id, lockSignal) : await this.acquire(name, run, lockSignal)
+            if (lockSignal.aborted) { release?.(); return }
+            if (release && message.method === 'lockNode') perNode.add(release)
             if (release === null) {
               send({ type: 'rpc-result', id: message.id, ok: true, result: null })
               return
@@ -858,7 +983,9 @@ export class Executor {
       fail(error)
       terminate()
     })
-    child.on('exit', () => {
+    child.on('close', () => {
+      exited.abort()
+      for (const release of perNode) release()
       nodeSignal.removeEventListener('abort', abort)
       resolveSettled()
       if (resultDone !== true) fail(new ExecutionError('isolated process exited before producing outputs'))
@@ -873,7 +1000,8 @@ export class Executor {
         origin: this.origin ?? '',
         runId: run.id,
         workflow: run.workflow,
-        config: this.config,
+        home: run.home,
+        config: run.config,
         workspace: run.workspace,
         inputs,
       },
@@ -918,8 +1046,12 @@ export function executionOrder(prompt) {
       throw new ExecutionError('node ' + id + ' has no class_type')
     }
     const set = new Set()
-    for (const value of Object.values(spec.inputs ?? {})) {
-      if (isLink(value) === true) set.add(value[0])
+    if (spec.linkInputs !== undefined && (!Array.isArray(spec.linkInputs)
+      || spec.linkInputs.some(key => typeof key !== 'string' || !isLink(spec.inputs?.[key])))) {
+      throw new ExecutionError('invalid linkInputs for node ' + id)
+    }
+    for (const [key, value] of Object.entries(spec.inputs ?? {})) {
+      if (linked(spec, key, value)) set.add(value[0])
     }
     dependencies.set(id, set)
   }
@@ -935,7 +1067,7 @@ export function executionOrder(prompt) {
     while (stack.length > 0) {
       const frame = stack[stack.length - 1]
       if (frame.deps === null) {
-        if (prompt[frame.id] === undefined) throw new ExecutionError('link points at unknown node ' + frame.id)
+        if (!Object.hasOwn(prompt, frame.id)) throw new ExecutionError('link points at unknown node ' + frame.id)
         frame.deps = [...dependencies.get(frame.id)]
       }
       if (frame.index < frame.deps.length) {
@@ -964,11 +1096,11 @@ const MAX_DISPLAY_TEXT = 20000
  * A JSON-safe copy of what a node received, for a view that displays it. Strings stay readable
  * (capped); arrays of strings keep their first items; other shapes are described, not copied.
  */
-function displayInputsOf(inputs) {
+function displayInputsOf(inputs, fullReply = false) {
   const shown = {}
   for (const [name, value] of Object.entries(inputs)) {
     if (typeof value === 'string') {
-      shown[name] = value.length > MAX_DISPLAY_TEXT ? value.slice(0, MAX_DISPLAY_TEXT) + '…' : value
+      shown[name] = !(fullReply && name === 'text') && value.length > MAX_DISPLAY_TEXT ? value.slice(0, MAX_DISPLAY_TEXT) + '…' : value
     } else if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
       shown[name] = value
     } else if (Array.isArray(value)) {
@@ -990,6 +1122,7 @@ function displayInputsOf(inputs) {
 /** A tiny, JSON-safe description of what a node returned, for the progress log. */
 function summarize(outputs) {
   return outputs.map((value) => {
+    if (value === SKIP) return { kind: 'skipped' }
     if (value === null || value === undefined) return { kind: 'null' }
     if (typeof value === 'string') {
       return value.length > 80 ? { kind: 'string', length: value.length } : { kind: 'string', value }

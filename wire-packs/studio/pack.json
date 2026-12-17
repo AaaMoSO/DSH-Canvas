@@ -1,0 +1,29 @@
+{
+  "name": "色彩工作室",
+  "nodes": [
+    {
+      "type": "WireMixer",
+      "title": "实时调色",
+      "description": "拖动 RGB 滑杆或选用预设，运行后把颜色发给「色板预览」。色板可以在同一条线上回传选色。",
+      "view": true,
+      "frame": "custom",
+      "width": 330, "height": 340, "minWidth": 292, "minHeight": 310,
+      "ports": [{ "name": "color", "side": "right", "type": "COLOR" }],
+      "fields": [
+        { "name": "r", "type": "INT", "min": 0, "max": 255, "step": 1, "default": 89 },
+        { "name": "g", "type": "INT", "min": 0, "max": 255, "step": 1, "default": 106 },
+        { "name": "b", "type": "INT", "min": 0, "max": 255, "step": 1, "default": 255 }
+      ]
+    },
+    {
+      "type": "WirePalette",
+      "title": "色板预览",
+      "description": "预览五种明暗色阶和文字对比度。运行后点击色块，沿原线将所选颜色传回「实时调色」。",
+      "view": true,
+      "frame": "custom",
+      "width": 330, "height": 340, "minWidth": 292, "minHeight": 310,
+      "ports": [{ "name": "color", "side": "left", "type": "COLOR" }],
+      "fields": [{ "name": "base", "type": "STRING", "default": "#596AFF" }]
+    }
+  ]
+}

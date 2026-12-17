@@ -30,201 +30,231 @@ function exportType(type) {
   return type === 'any' || type === undefined || type === null ? WILDCARD_TYPE : type
 }
 
-/**
- * Serialise to the ComfyUI frontend workflow format: nodes carry a class `type`, `pos` is the
- * body top-left with the title bar drawn above it, and links are
- * `[id, originNode, originSlot, targetNode, targetSlot, type]`.
- */
-function toComfyWorkflow(graph, widgetNamesByNode, ctx) {
-  const nodeIds = new Map()
-  graph.nodes.forEach((node, index) => nodeIds.set(node.id, index + 1))
-  const linkIds = new Map()
-  graph.links.forEach((link, index) => linkIds.set(link.id, index + 1))
-  const round = (value) => Math.round(value * 100) / 100
+// The core serializes only its own fields. Preserve the rest in document.extra and
+// index originals by Canvas id so reordering/deleting nodes never moves metadata.
+const META = '__dshComfy'
+const validId = (id) => Number.isSafeInteger(id) || (typeof id === 'string' && id !== '')
+function check(condition, detail) {
+  if (!condition) throw new Error('无法无损转换 ComfyUI 工作流，已阻止回写：' + detail)
+}
 
-  // Which inputs ComfyUI will list for a node: real sockets, plus widget inputs that a link
-  // converted. Everything else stays a widget and lives in `widgets_values`.
-  const keptInputsByNode = new Map()
-  for (const node of graph.nodes) {
-    const names = widgetNamesByNode?.get(node.id) ?? new Set()
-    const linked = new Set(graph.links
-      .filter((item) => item.to[0] === node.id)
-      .map((item) => item.to[1]))
-    keptInputsByNode.set(node.id, node.inputs.filter((port) => names.has(port.name) !== true
-      || linked.has(port.id)))
+function readLink(entry) {
+  const [id, from, output, to, input, type] = Array.isArray(entry) ? entry
+    : [entry?.id, entry?.origin_id, entry?.origin_slot, entry?.target_id, entry?.target_slot, entry?.type]
+  check(validId(id) && validId(from) && validId(to) && Number.isInteger(output) && Number.isInteger(input), '连线格式无效')
+  return { id, from, output, to, input, type }
+}
+
+function widgetData(item, ctx) {
+  const values = item.widgets_values ?? []
+  check(Array.isArray(values) || typeof values === 'object', '控件格式无效')
+  if (!Array.isArray(values)) return { widgets: { ...values }, names: null }
+  const names = ctx.widgetNamesOf?.({ type: item.type }) ?? []
+  const widgets = Object.create(null)
+  // ComfyUI inserts a front-end-only control after seed/noise_seed. Preserve its
+  // original position and map the following parameters to their actual names.
+  let next = 0
+  const keys = values.map((value, index) => {
+    if (index > 0 && ['seed', 'noise_seed'].includes(names[next - 1]) &&
+      ['fixed', 'randomize', 'increment', 'decrement'].includes(value) && values.length > names.length) return null
+    const key = names[next++] || ('widget_' + index)
+    check(!Object.hasOwn(widgets, key), '重复的控件名称 ' + key)
+    widgets[key] = value
+    return key
+  })
+  return { widgets, names: keys }
+}
+
+function parseWorkflow(raw, ctx) {
+  if (!Array.isArray(raw?.nodes) || !raw.nodes.some((node) => node?.pos !== undefined)) return null
+  check(Array.isArray(raw.links ?? []), '不支持的连线格式')
+  check(!raw.extra || (typeof raw.extra === 'object' && !Array.isArray(raw.extra) && !Object.hasOwn(raw.extra, META)), '扩展元数据冲突')
+  const { nodes: originals, links: wires = [], groups = [], config = {}, extra = {}, ...header } = raw
+  check(Array.isArray(groups) && config && typeof config === 'object' && !Array.isArray(config), '分组或配置格式无效')
+  const meta = { header, nodes: {}, links: {}, originalSource: extra?.comfyuiSource }
+  const byId = new Map()
+  const nodes = originals.map((item) => {
+    check(validId(item?.id) && !byId.has(item.id) && typeof item.type === 'string' && item.type.trim(), '节点 ID 或类型无效')
+    const id = uid('n')
+    const color = ctx.presetByBody(String(item.bgcolor ?? '').toLowerCase())?.id ?? null
+    const { widgets, names } = widgetData(item, ctx)
+    const ports = (list, prefix) => {
+      check(Array.isArray(list), '端口列表无效')
+      return list.map((slot) => {
+        check(typeof slot?.name === 'string' && slot.name, '缺少端口名称')
+        return { id: uid(prefix), name: slot.name, type: typeof slot.type === 'string' ? slot.type : WILDCARD_TYPE }
+      })
+    }
+    const node = {
+      id, type: item.type, mode: num(item.mode, 0), color, widgets,
+      title: item.title || item.type,
+      x: num(item.pos?.[0], 100) - BORDER, y: num(item.pos?.[1], 100) - BORDER - HEADER_H,
+      w: num(item.size?.[0], NODE_W) + 2 * BORDER, h: num(item.size?.[1], 0) + 2 * BORDER + HEADER_H,
+      inputs: ports(item.inputs ?? [], 'i'), outputs: ports(item.outputs ?? [], 'o'),
+    }
+    byId.set(item.id, node)
+    meta.nodes[id] = { item, names, color }
+    return node
+  })
+  const ids = new Map()
+  const targets = new Set()
+  const links = wires.map((entry) => {
+    const { id, from, output, to, input } = readLink(entry)
+    const source = byId.get(from)
+    const target = byId.get(to)
+    const out = source?.outputs[output]
+    const into = target?.inputs[input]
+    check(out && into && !ids.has(id) && !targets.has(into.id), '无法解析或重复的连线 ' + id)
+    ids.set(id, { into, out })
+    targets.add(into.id)
+    const key = uid('l')
+    meta.links[key] = entry
+    return { id: key, from: [source.id, out.id], to: [target.id, into.id] }
+  })
+  for (const item of originals) {
+    const node = byId.get(item.id)
+    for (const [i, slot] of (item.inputs ?? []).entries()) {
+      check(slot.link == null || ids.get(slot.link)?.into === node.inputs[i], '输入端口引用的连线不一致')
+    }
+    for (const [i, slot] of (item.outputs ?? []).entries()) {
+      check((slot.links ?? []).every((id) => ids.get(id)?.out === node.outputs[i]), '输出端口引用的连线不一致')
+    }
   }
+  return { nodes, links, groups, config, extra: { ...extra, [META]: meta } }
+}
 
+// A conversion may lose sockets during normalization if the installed node pack
+// no longer matches the file. Validate before permitting edits or execution.
+function validateImport(original, graph) {
+  const originals = new Map(original.nodes.map((node) => [node.id, node]))
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]))
+  const links = new Map(graph.links.map((link) => [link.id, link]))
+  check(graph.extra?.[META] && original.nodes.every((node) => nodes.has(node.id)), '节点或来源信息缺失')
+  function portIdentity(ports, id) {
+    const index = ports.findIndex((port) => port.id === id)
+    if (index < 0) return null
+    const name = ports[index].name
+    const occurrence = ports.slice(0, index).filter((port) => port.name === name).length
+    return JSON.stringify([name, occurrence])
+  }
+  const same = (before, after, side) => {
+    if (before[0] !== after[0]) return false
+    const key = portIdentity(originals.get(before[0])[side], before[1])
+    return key !== null && key === portIdentity(nodes.get(after[0])[side], after[1])
+  }
+  for (const wire of original.links) {
+    const next = links.get(wire.id)
+    check(next && same(wire.from, next.from, 'outputs') && same(wire.to, next.to, 'inputs'),
+      '节点库无法恢复连线 ' + wire.id)
+  }
+}
+
+function originalSlots(current, stored, label) {
+  const pools = new Map()
+  for (const slot of stored ?? []) {
+    if (!pools.has(slot.name)) pools.set(slot.name, [])
+    pools.get(slot.name).push(slot)
+  }
+  const rows = current.map((port) => ({ port, old: pools.get(port.name)?.shift() }))
+  for (const pool of pools.values()) check(!pool.length, label + ' 的原始端口缺失')
+  return rows
+}
+
+function saveWidgets(node, record, ctx) {
+  const original = record?.item.widgets_values
+  const values = ctx.widgetValues?.(node) ?? node.widgets
+  if (original === undefined) return Array.isArray(values) ? values : undefined
+  const names = [...ctx.widgetInputNames(node)]
+  const store = { ...(node.widgetStore ?? (Array.isArray(node.widgets) ? {} : node.widgets)) }
+  if (Array.isArray(values)) names.forEach((key, i) => { if (values[i] !== undefined) store[key] = values[i] })
+  if (record.names === null) return { ...original, ...store }
+  const saved = original.map((value, index) => {
+    const key = record.names[index]
+    if (key == null) return value
+    const name = /^widget_\d+$/.test(key) && !Object.hasOwn(store, key) ? names[index] : key
+    return name && Object.hasOwn(store, name) ? store[name] : value
+  })
+  if (Array.isArray(values)) {
+    const mapped = record.names.filter((key) => key !== null).length
+    if (values.length > mapped) saved.push(...values.slice(mapped))
+  }
+  return saved
+}
+
+function serializeWorkflow(graph, ctx) {
+  const { [META]: meta, comfyuiSource, ...extra } = graph.extra ?? {}
+  check(!comfyuiSource || meta, '缺少原始后端文件信息，请重新打开工作流')
+  const header = meta?.header ?? { version: 0.4 }
+  if (meta?.originalSource !== undefined) extra.comfyuiSource = meta.originalSource
+  const modern = Number(header.version) >= 1
+  let nodeCounter = num(header.state?.lastNodeId ?? header.last_node_id, 0)
+  let linkCounter = num(header.state?.lastLinkId ?? header.last_link_id, 0)
+  for (const { item } of Object.values(meta?.nodes ?? {})) nodeCounter = Math.max(nodeCounter, num(item.id, 0))
+  for (const item of Object.values(meta?.links ?? {})) linkCounter = Math.max(linkCounter, num(readLink(item).id, 0))
+  const byId = new Map()
+  const used = new Set(graph.links.map((wire) => JSON.stringify(wire.to)))
   const nodes = graph.nodes.map((node, index) => {
-    const type = node.type.trim()
-    const widgetNames = widgetNamesByNode?.get(node.id) ?? new Set()
-    const kept = keptInputsByNode.get(node.id) ?? node.inputs
-    const inputs = kept.map((port) => {
-      const link = graph.links.find((item) => item.to[0] === node.id && item.to[1] === port.id)
-      const entry = {
-        name: port.name,
-        type: exportType(port.type),
-        link: link === undefined ? null : linkIds.get(link.id),
-      }
-      if (widgetNames.has(port.name) === true) entry.widget = { name: port.name }
-      return entry
-    })
-    const outputs = node.outputs.map((port) => ({
-      name: port.name,
-      type: exportType(port.type),
-      links: graph.links
-        .filter((item) => item.from[0] === node.id && item.from[1] === port.id)
-        .map((item) => linkIds.get(item.id)),
-    }))
-    const preset = ctx.presetOf(node.color)
+    const record = meta?.nodes[node.id]
+    const old = record?.item
+    check(!old || old.type === node.type, '节点类型变化 ' + node.title)
+    const widgets = new Set(ctx.widgetInputNames(node))
+    const ins = originalSlots(node.inputs, old?.inputs, node.type).filter(({ port, old }) =>
+      old || !widgets.has(port.name) || used.has(JSON.stringify([node.id, port.id])))
+    const outs = originalSlots(node.outputs, old?.outputs, node.type)
     const entry = {
-      id: nodeIds.get(node.id),
-      type,
-      // `pos` is the body top-left: litegraph draws the title bar above it.
-      pos: [round(node.x + BORDER), round(node.y + BORDER + HEADER_H)],
-      // `size` is the body box.
-      size: [round(node.w - 2 * BORDER), round(ctx.nodeHeight(node) - 2 * BORDER - HEADER_H)],
-      flags: {},
-      order: index,
-      mode: num(node.mode, 0),
-      inputs,
-      outputs,
-      properties: { 'Node name for S&R': type },
+      ...(old ?? { id: ++nodeCounter, flags: {}, order: index, properties: { 'Node name for S&R': node.type } }),
+      type: node.type, mode: num(node.mode, 0),
+      pos: [node.x + BORDER, node.y + BORDER + HEADER_H],
+      size: [node.w - 2 * BORDER, ctx.nodeHeight(node) - 2 * BORDER - HEADER_H],
+      inputs: ins.map(({ port, old }) => ({ ...(old ?? { name: port.name, type: exportType(port.type),
+        ...(widgets.has(port.name) ? { widget: { name: port.name } } : {}) }), link: null })),
+      outputs: outs.map(({ port, old }) => ({ ...(old ?? { name: port.name, type: exportType(port.type) }),
+        links: old?.links === null ? null : [] })),
     }
-    if (node.title !== '' && node.title !== type) entry.title = node.title
-    const values = typeof ctx.widgetValues === 'function' ? ctx.widgetValues(node) : node.widgets
-    if (Array.isArray(values)) entry.widgets_values = values
-    if (preset !== null) {
-      entry.color = preset.header
-      entry.bgcolor = preset.body
+    if (node.title && node.title !== node.type) entry.title = node.title
+    else if (old?.title !== node.title) delete entry.title
+    if (node.color !== record?.color) {
+      const preset = ctx.presetOf(node.color)
+      if (preset) { entry.color = preset.header; entry.bgcolor = preset.body }
+      else { delete entry.color; delete entry.bgcolor }
     }
+    const values = saveWidgets(node, record, ctx)
+    if (values !== undefined) entry.widgets_values = values
+    check(!byId.has(node.id), '重复节点 ID')
+    const slots = (rows) => {
+      const positions = new Map(rows.map(({ port }, i) => [port.id, i]))
+      check(positions.size === rows.length, '端口 ID 重复')
+      return positions
+    }
+    byId.set(node.id, { entry, ins: slots(ins), outs: slots(outs) })
     return entry
   })
-
-  const links = graph.links.map((link) => {
-    const fromNode = graph.nodes.find((node) => node.id === link.from[0])
-    const toNode = graph.nodes.find((node) => node.id === link.to[0])
-    const fromPort = fromNode === undefined ? undefined : fromNode.outputs.find((port) => port.id === link.from[1])
-    return [
-      linkIds.get(link.id),
-      nodeIds.get(link.from[0]),
-      fromNode === undefined ? -1 : fromNode.outputs.findIndex((port) => port.id === link.from[1]),
-      nodeIds.get(link.to[0]),
-      toNode === undefined
-        ? -1
-        : (keptInputsByNode.get(toNode.id) ?? toNode.inputs)
-          .findIndex((port) => port.id === link.to[1]),
-      fromPort === undefined ? WILDCARD_TYPE : exportType(fromPort.type),
-    ]
+  const links = graph.links.map((wire) => {
+    const src = byId.get(wire.from[0])
+    const dst = byId.get(wire.to[0])
+    const output = src?.outs.get(wire.from[1])
+    const input = dst?.ins.get(wire.to[1])
+    check(output !== undefined && input !== undefined && dst.entry.inputs[input].link == null, '无法恢复连线 ' + wire.id)
+    const old = meta?.links[wire.id]
+    const out = src.entry.outputs[output]
+    const { id, type } = old ? readLink(old) : { id: ++linkCounter, type: out.type }
+    if (out.links === null) out.links = []
+    out.links.push(id)
+    dst.entry.inputs[input].link = id
+    if (Array.isArray(old) || (!old && !modern)) {
+      return [id, src.entry.id, output, dst.entry.id, input, type, ...(old?.slice(6) ?? [])]
+    }
+    return { ...old, id, origin_id: src.entry.id, origin_slot: output, target_id: dst.entry.id, target_slot: input, type }
   })
-
-  return {
-    last_node_id: Math.max(graph.nodes.length, ...graph.nodes.map((node) => num(node.comfyId, 0))),
-    last_link_id: graph.links.length,
-    nodes,
-    links,
-    groups: Array.isArray(graph.groups) ? graph.groups : [],
-    config: graph.config !== null && typeof graph.config === 'object' ? graph.config : {},
-    extra: graph.extra !== null && typeof graph.extra === 'object' ? graph.extra : {},
-    version: 0.4,
-  }
-}
-
-/** Map a ComfyUI positional `widgets_values` array onto the definition's widget names. */
-function widgetStoreFrom(item, ctx) {
-  const values = Array.isArray(item.widgets_values) ? item.widgets_values : []
-  if (values.length === 0) return {}
-  const type = typeof item.type === 'string' ? item.type : ''
-  const names = ctx !== null && ctx !== undefined && typeof ctx.widgetNamesOf === 'function'
-    ? ctx.widgetNamesOf({ type })
-    : []
-  const store = {}
-  values.forEach((value, index) => {
-    const name = typeof names[index] === 'string' && names[index] !== '' ? names[index] : 'widget_' + index
-    store[name] = value
-  })
-  return store
-}
-
-function looksLikeComfyWorkflow(raw) {
-  if (raw === null || typeof raw !== 'object' || !Array.isArray(raw.nodes)) return false
-  return raw.nodes.some((node) => node !== null && typeof node === 'object' && Array.isArray(node.pos))
-}
-
-/** Read a ComfyUI workflow back into the canvas model (best effort, as the file declares). */
-function fromComfyWorkflow(raw, ctx) {
-  const nodes = []
-  const byComfyId = new Map()
-  for (const item of raw.nodes) {
-    if (item === null || typeof item !== 'object') continue
-    const id = uid('n')
-    const pos = Array.isArray(item.pos) ? item.pos : [100, 100]
-    const size = Array.isArray(item.size) ? item.size : [NODE_W, 80]
-    const title = typeof item.title === 'string' ? item.title : ''
-    const type = typeof item.type === 'string' ? item.type : ''
-    const bgcolor = typeof item.bgcolor === 'string' ? item.bgcolor.toLowerCase() : ''
-    const preset = ctx.presetByBody(bgcolor)
-    nodes.push({
-      id,
-      x: num(pos[0], 100) - BORDER,
-      y: num(pos[1], 100) - BORDER - HEADER_H,
-      w: num(size[0], NODE_W) + 2 * BORDER,
-      h: num(size[1], 0) + 2 * BORDER + HEADER_H,
-      title: title !== '' ? title : type,
-      type,
-      mode: num(item.mode, 0),
-      widgets: widgetStoreFrom(item, ctx),
-      color: preset === null ? null : preset.id,
-      inputs: (Array.isArray(item.inputs) ? item.inputs : []).map((slot) => ({
-        id: uid('i'),
-        name: typeof slot?.name === 'string' && slot.name !== '' ? slot.name : 'in',
-        type: typeof slot?.type === 'string' && slot.type !== '' ? slot.type : WILDCARD_TYPE,
-      })),
-      outputs: (Array.isArray(item.outputs) ? item.outputs : []).map((slot) => ({
-        id: uid('o'),
-        name: typeof slot?.name === 'string' && slot.name !== '' ? slot.name : 'out',
-        type: typeof slot?.type === 'string' && slot.type !== '' ? slot.type : WILDCARD_TYPE,
-      })),
-    })
-    byComfyId.set(item.id, id)
-  }
-
-  const byId = new Map(nodes.map((node) => [node.id, node]))
-  const links = []
-  for (const entry of Array.isArray(raw.links) ? raw.links : []) {
-    if (!Array.isArray(entry) || entry.length < 5) continue
-    const originNode = byId.get(byComfyId.get(entry[1]))
-    const targetNode = byId.get(byComfyId.get(entry[3]))
-    if (originNode === undefined || targetNode === undefined) continue
-    const originPort = originNode.outputs[entry[2]]
-    const targetPort = targetNode.inputs[entry[4]]
-    if (originPort === undefined || targetPort === undefined) continue
-    links.push({ id: uid('l'), from: [originNode.id, originPort.id], to: [targetNode.id, targetPort.id] })
-  }
-  return {
-    nodes,
-    links,
-    groups: Array.isArray(raw.groups) ? raw.groups : [],
-    extra: raw.extra !== null && typeof raw.extra === 'object' && Array.isArray(raw.extra) !== true
-      ? raw.extra
-      : {},
-    config: raw.config !== null && typeof raw.config === 'object' && Array.isArray(raw.config) !== true
-      ? raw.config
-      : {},
-  }
+  const counters = modern
+    ? { state: { ...header.state, lastNodeId: nodeCounter, lastLinkId: linkCounter } }
+    : { last_node_id: nodeCounter, last_link_id: linkCounter }
+  return { ...header, ...counters, nodes, links, groups: graph.groups ?? [], config: graph.config ?? {}, extra }
 }
 
 export const adapter = {
-  id: 'comfyui',
-  name: 'ComfyUI 工作流',
-  extension: 'json',
-  /** `raw` is the parsed file; returns a canvas graph or null when this is not its format. */
-  parse(raw, ctx) {
-    return looksLikeComfyWorkflow(raw) ? fromComfyWorkflow(raw, ctx) : null
-  },
-  serialize(graph, ctx) {
-    const widgetNames = new Map(graph.nodes.map((node) => [node.id, new Set(ctx.widgetInputNames(node))]))
-    return toComfyWorkflow(graph, widgetNames, ctx)
-  },
+  id: 'comfyui', name: 'ComfyUI 工作流', extension: 'json',
+  parse: parseWorkflow, validateImport, serialize: serializeWorkflow,
 }
 
 const EXT = '/node-canvas/ext/comfyui'
@@ -233,7 +263,7 @@ async function call(pathname, init) {
   const response = await fetch(EXT + pathname, init === undefined ? { cache: 'no-store' } : { cache: 'no-store', ...init })
   const payload = await response.json().catch(() => null)
   if (response.ok !== true || payload?.ok !== true) {
-    throw new Error(payload?.error ?? 'HTTP ' + response.status)
+    throw Object.assign(new Error(payload?.error ?? 'HTTP ' + response.status), { status: response.status })
   }
   return payload
 }
@@ -297,8 +327,11 @@ const backend = {
     const payload = await call('/run/' + encodeURIComponent(id))
     return { status: payload.status, error: payload.error, images: payload.images ?? [] }
   },
-  async cancel() {
-    await call('/interrupt', { method: 'POST' })
+  async cancel(id) {
+    if (typeof id !== 'string' || !id.trim()) throw new Error('缺少 promptId。')
+    return call('/interrupt', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ promptId: id }),
+    })
   },
   /**
    * A new workflow for this source. The canvas asks instead of assuming: ComfyUI's new workflow is
@@ -327,39 +360,43 @@ const backend = {
   },
   /** Import: a ComfyUI workflow file, read by the adapter this same extension registered. */
   importWorkflow(file, context) {
-    return { graph: context.parse(file.text, 'comfyui') }
+    return { graph: context.parse(file.text) }
   },
   /** Save the edited graph where ComfyUI's workflow list reads it. */
-  async writeWorkflow(name, workflow) {
-    return call('/workflow/write', {
+  async writeWorkflow(name, workflow, { expectedRevision } = {}) {
+    const { revision } = await call('/workflow/write', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name, workflow }),
+      body: JSON.stringify({ name, workflow, expectedRevision }),
     })
+    return { revision }
   },
   async listWorkflows() {
     const payload = await call('/workflow/list')
     return payload.workflows ?? []
   },
   /** Rename one of ComfyUI's own workflow files. */
-  async renameWorkflow(from, to) {
+  async renameWorkflow(from, to, { expectedRevision } = {}) {
     return call('/workflow/rename', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ from, to }),
+      body: JSON.stringify({ from, to, expectedRevision }),
     })
   },
   /** Delete one of ComfyUI's own workflow files. */
-  async deleteWorkflow(name) {
+  async deleteWorkflow(name, { expectedRevision } = {}) {
     return call('/workflow/delete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, expectedRevision }),
     })
   },
   async readWorkflow(name) {
+    return (await backend.readVersioned(name)).text
+  },
+  async readVersioned(name) {
     const payload = await call('/workflow/read?name=' + encodeURIComponent(name))
-    return payload.text
+    return { text: payload.text, revision: payload.revision }
   },
 }
 

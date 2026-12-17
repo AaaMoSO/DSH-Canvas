@@ -1,38 +1,24 @@
-/**
- * Host half of the node-canvas bundle.
- *
- * The canvas is a pure UI editor with no node definitions of its own; its node library is the
- * `packs/` folder next to this module. This half exposes that folder to the page:
- *
- *   GET /node-canvas/packs        -> every pack and the node definitions it declares
- *
- * A pack is a directory under `packs/` holding `pack.json`:
- *
- *   { "name": "My pack", "nodes": [ { "type": "X", "display_name": "X", "category": "a/b",
- *     "inputs": [ { "name": "model", "type": "MODEL" },
- *                 { "name": "steps", "type": "INT", "widget": true, "default": 20 } ],
- *     "outputs": [ { "name": "LATENT", "type": "LATENT" } ] } ] }
- *
- * The shape mirrors ComfyUI's `/object_info`, so a pack can be produced from a running ComfyUI
- * snapshot or (later) read out of a Python custom-node package.
- */
+/** Canvas Wire Host — persistent libraries, extension routes and network lifecycle. */
 
-import { readdir, readFile, stat, writeFile, mkdir, unlink, rm, rename } from 'node:fs/promises'
+import { readdir, readFile, stat, writeFile, mkdir, unlink, lstat, rename, link } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { WorkflowError, createWorkflowStorage } from './workflow-storage.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import path from 'node:path'
-import { Executor, ExecutionError } from './executor.js'
+import { WireHost } from './wire-host.js'
+import { extensionDirs, installExtension, unregisterExtension, restoreBuiltin, setExtensionEnabled, writeExtensionOrder, readManifest } from './wire-registry.js'
+import { ExtensionError, safeExtensionPath, exportExtension, sourceFile } from './wire-archive.js'
+import { catalog } from './wire-catalog.js'
+import { wireCodec, toWireDocument, fromWireDocument } from './wire-document.js'
 
 const PREFIX = '/node-canvas'
 const PACKS_DIR = fileURLToPath(new URL('./packs/', import.meta.url))
 // Extension packages registered at runtime: `extensions/<id>/` for uploaded ones, or any folder
 // the user points at. Each is a pack with an optional `extension.json` manifest.
 const EXTENSIONS_DIR = fileURLToPath(new URL('./extensions/', import.meta.url))
-const EXTENSIONS_FILE = fileURLToPath(new URL('./extensions.json', import.meta.url))
-const MAX_EXTENSION_FILES = 200
-const MAX_EXTENSION_FILE_BYTES = 512 * 1024
-const MAX_EXTENSION_TOTAL_BYTES = 8 * 1024 * 1024
 // What an extension may serve to the canvas: its own code, data and a square icon.
 const EXTENSION_FILE_TYPES = {
+  '.css': 'text/css; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
@@ -44,18 +30,34 @@ const EXTENSION_FILE_TYPES = {
   '.gif': 'image/gif',
 }
 // Saved workflows: one `<name>.json` per workflow, holding the canvas document itself.
-const WORKFLOWS_DIR = fileURLToPath(new URL('./workflows/', import.meta.url))
+const WORKFLOWS_DIR = fileURLToPath(new URL('./wire-workflows/', import.meta.url))
 // Programs for nodes that belong to no pack live here, keyed by node type.
 const FALLBACK_PROGRAMS = fileURLToPath(new URL('./nodes/', import.meta.url))
 // Files a browser dropped land here; their absolute paths are what the canvas hands to a backend.
 const INBOX_DIR = fileURLToPath(new URL('./inbox/', import.meta.url))
 const MAX_INBOX_BYTES = 64 * 1024 * 1024
-// Node programs live beside the packs: one `<Type>.mjs` per executable node type.
-const executor = new Executor({
-  rootDir: fileURLToPath(new URL('./', import.meta.url)),
-  // Extension packages may ship node programs too; bundled ones count as registered.
-  extraDirs: async () => [...(await extensionDirs()).values()].map((entry) => entry.path),
-})
+const networks = new WireHost(
+  () => pluginCtx?.webServer.getOrigin?.(),
+  async ({ runId, nodeId, settings, payload }, signal) => {
+    const ctx = pluginCtx
+    const api = ctx?.get('conversationApi')
+    if (!api || typeof api.ask !== 'function') {
+      throw new WorkflowError(503, 'DSH Agents 未启用，请先启用 DSH Agents 插件')
+    }
+    let sessionId
+    try {
+      const value = JSON.parse(settings?.settings ?? '{}')
+      sessionId = typeof value?.sessionId === 'string' ? value.sessionId : ''
+    } catch {
+      sessionId = ''
+    }
+    if (!sessionId) throw new WorkflowError(400, '请先在 DSH Agents 节点选择目标对话')
+    return api.ask(sessionId, payload, {
+      signal,
+      idempotencyKey: `canvas:${runId}:${nodeId}`,
+    })
+  },
+)
 // Extension host modules register their routes once per file version, and are told to close what
 // they opened before a new version replaces them.
 const extensionHosts = new Map()
@@ -151,6 +153,10 @@ async function settleExtensionLoad(id) {
     await withDeadline(() => loading, CLEANUP_DEADLINE_MS, 'load of extension ' + id)
   }
 }
+async function invalidateExtension(id) {
+  await disposeExtensionHost(id)
+  await settleExtensionLoad(id)
+}
 const MAX_PACK_BYTES = 4 * 1024 * 1024
 const MAX_RUN_BODY = 16 * 1024 * 1024
 
@@ -169,17 +175,9 @@ let pluginCtx = null
 export function apply(ctx) {
   pluginClosing = false
   pluginCtx = ctx
-  // Node programs get the canvas' own origin. The desktop Host binds a random port, so a program
-  // that guessed one would be wrong.
   ctx.effect(() => {
-    try {
-      executor.origin = ctx.webServer.getOrigin()
-    } catch {
-      executor.origin = ''
-    }
     return async () => {
-      executor.cancelAll()
-      executor.origin = ''
+      await networks.cancelAll()
       if (pluginCtx === ctx) pluginCtx = null
       // Closing is set before the snapshot: a load that starts from now on has no one to finish for.
       pluginClosing = true
@@ -191,18 +189,7 @@ export function apply(ctx) {
       }))
     }
   })
-  // Say once, at startup, which execution model a timeout implies. The run log carries it too, but
-  // the surprise ("why is my node in a child process?") happens before the first run.
-  void executor.loadConfig().then(() => {
-    const mode = typeof executor.config.nodeIsolation === 'string' ? executor.config.nodeIsolation : 'auto'
-    const timed = typeof executor.config.nodeTimeoutMs === 'number' && executor.config.nodeTimeoutMs > 0
-    if (mode === 'process' || (mode === 'auto' && timed)) {
-      console.log('[node-canvas] node programs run in isolated processes'
-        + (mode === 'auto' ? ' (nodeTimeoutMs > 0); set nodeIsolation to "in-process" to opt out' : ''))
-    }
-  }).catch(() => {
-    // A config that cannot be read leaves the executor at its defaults.
-  })
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: PREFIX,
@@ -249,9 +236,20 @@ async function readAccount(url) {
 async function handle(req, res) {
   const url = new URL(req.url ?? '/', 'http://localhost')
   try {
-    if (url.pathname === `${PREFIX}/packs` || url.pathname === `${PREFIX}/packs/`) {
+    if (['/node-canvas/wire/wire-views.mjs', '/node-canvas/wire/wire-kit.mjs', '/node-canvas/wire/view.mjs'].includes(url.pathname)) {
       if (req.method !== 'GET') throw new HttpError(405, 'use GET')
-      send(res, 200, { ok: true, packs: await readPacks() })
+      const file = url.pathname.endsWith('/view.mjs')
+        ? (await catalog()).views.get(url.searchParams.get('pack'))
+        : new URL('./' + path.basename(url.pathname), import.meta.url)
+      if (!file) throw new HttpError(404, 'Missing view module')
+      const source = await readFile(file)
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(source)
+      return
+    }
+    if (url.pathname === `${PREFIX}/wire/packs` || url.pathname === `${PREFIX}/wire/packs/`) {
+      if (req.method !== 'GET') throw new HttpError(405, 'use GET')
+      send(res, 200, { ok: true, packs: (await catalog()).packs })
       return
     }
     if (url.pathname === `${PREFIX}/account`) {
@@ -285,63 +283,63 @@ async function handle(req, res) {
       sendImage(res, root, name)
       return
     }
-    if (url.pathname === `${PREFIX}/workflows`) {
-      if (req.method !== 'GET') throw new HttpError(405, 'use GET')
-      send(res, 200, { ok: true, workflows: await listWorkflows() })
+    if (url.pathname === PREFIX + '/document') {
+      if (req.method !== 'POST') throw new HttpError(405, 'use POST')
+      const body = await readJson(req)
+      if (body?.document) send(res, 200, { ok: true, graph: fromWireDocument(body.document) })
+      else send(res, 200, { ok: true, document: toWireDocument(body?.graph) })
       return
     }
-    const renameMatch = /^\/node-canvas\/workflows\/(.+)\/rename$/.exec(url.pathname)
+    if (url.pathname === PREFIX + '/wire/workflows') {
+      if (req.method !== 'GET') throw new HttpError(405, 'use GET')
+      send(res, 200, { ok: true, workflows: await localWorkflows.list() })
+      return
+    }
+    const renameMatch = /^\/node-canvas\/wire\/workflows\/(.+)\/rename$/.exec(url.pathname)
     if (renameMatch !== null) {
       if (req.method !== 'POST') throw new HttpError(405, 'use POST')
-      const from = workflowName(decodeURIComponent(renameMatch[1]))
+      const from = decodeURIComponent(renameMatch[1])
       const body = await readJson(req)
-      const to = workflowName(body.to)
-      if (from === null || to === null) throw new HttpError(400, 'invalid workflow name')
-      const document = await readWorkflow(from)
-      if (document === null) throw new HttpError(404, 'no workflow named ' + from)
-      if ((await readWorkflow(to)) !== null) throw new HttpError(409, 'a workflow named ' + to + ' already exists')
-      await writeWorkflow(to, document.graph, document.home)
-      await deleteWorkflowFile(from)
-      send(res, 200, { ok: true, name: to })
+      send(res, 200, { ok: true, ...await localWorkflows.rename(from, body?.to, body?.expectedRevision) })
       return
     }
-    const workflowMatch = /^\/node-canvas\/workflows\/(.+)$/.exec(url.pathname)
+    const workflowMatch = /^\/node-canvas\/wire\/workflows\/(.+)$/.exec(url.pathname)
     if (workflowMatch !== null) {
-      const name = workflowName(decodeURIComponent(workflowMatch[1]))
-      if (name === null) throw new HttpError(400, 'invalid workflow name')
+      const name = decodeURIComponent(workflowMatch[1])
       if (req.method === 'DELETE') {
-        if ((await deleteWorkflowFile(name)) !== true) throw new HttpError(404, 'no workflow named ' + name)
+        const body = await readJson(req)
+        await localWorkflows.remove(name, body?.expectedRevision)
         send(res, 200, { ok: true })
         return
       }
       if (req.method === 'GET') {
-        const document = await readWorkflow(name)
-        if (document === null) throw new HttpError(404, 'no workflow named ' + name)
-        send(res, 200, { ok: true, name, home: document.home, graph: document.graph })
+        const { home, graph, revision } = await localWorkflows.read(name)
+        send(res, 200, { ok: true, name, home, graph, revision })
         return
       }
       if (req.method === 'PUT') {
         const body = await readJson(req)
-        const graph = body.graph !== null && typeof body.graph === 'object' ? body.graph : null
-        if (graph === null) throw new HttpError(400, 'body needs { graph }')
-        await writeWorkflow(name, graph, body.home)
-        send(res, 200, { ok: true, name })
+        if (body?.home !== undefined && body.home !== 'local') throw new HttpError(400, 'Expected a local workflow')
+        const result = await localWorkflows.save(name, { graph: body?.graph }, body?.expectedRevision)
+        send(res, 200, { ok: true, ...result })
         return
       }
       throw new HttpError(405, 'use GET or PUT')
     }
-    const extensionRoute = /^\/node-canvas\/ext\/([A-Za-z0-9_\-\u4e00-\u9fa5]+)(\/[^?]*)?$/.exec(url.pathname)
+    const extensionRoute = /^\/node-canvas\/ext\/([^/]+)(\/[^?]*)?$/.exec(url.pathname)
     if (extensionRoute !== null) {
       const id = decodeURIComponent(extensionRoute[1])
       const rest = extensionRoute[2] ?? '/'
+      const generation = extensionGeneration(id)
       const extension = (await extensionDirs()).get(id)
-      if (extension === undefined) throw new HttpError(404, 'unknown extension ' + id)
+      if (!extension?.enabled || generation !== extensionGeneration(id)) throw new HttpError(404, 'unknown or disabled extension ' + id)
       const host = await loadExtensionHost(extension)
       if (host === null) throw new HttpError(404, 'extension ' + id + ' has no host module')
       const route = host.routes.find((item) => item.method === req.method
         && (item.path.endsWith('*') ? rest.startsWith(item.path.slice(0, -1)) : item.path === rest))
       if (route === undefined) throw new HttpError(404, 'no route ' + req.method + ' ' + rest)
       const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readJson(req)
+      if (generation !== extensionGeneration(id)) throw new HttpError(409, 'extension changed')
       const result = await route.handler({ url, query: url.searchParams, body, id, log: console.log })
       const status = typeof result?.status === 'number' ? result.status : 200
       send(res, status, result !== null && typeof result === 'object' && 'body' in result ? result.body : result ?? { ok: true })
@@ -350,15 +348,33 @@ async function handle(req, res) {
     if (url.pathname === `${PREFIX}/extensions`) {
       if (req.method === 'GET') {
         const listed = await listExtensions()
-        send(res, 200, { ok: true, extensions: listed.extensions, order: listed.order })
+        send(res, 200, { ok: true, ...listed })
         return
       }
       if (req.method === 'POST') {
         const body = await readJson(req)
-        send(res, 200, { ok: true, extension: await installExtension(body) })
+        send(res, 200, { ok: true, extension: await describeExtension(await installExtension(body)) })
         return
       }
       throw new HttpError(405, 'use GET or POST')
+    }
+    if (url.pathname === PREFIX + '/extensions/restore' && req.method === 'POST') {
+      const body = await readJson(req)
+      send(res, 200, { ok: true, extension: await describeExtension(await restoreBuiltin(body?.id)) })
+      return
+    }
+    if (url.pathname === PREFIX + '/extensions/enabled' && req.method === 'POST') {
+      const body = await readJson(req)
+      const entry = await setExtensionEnabled(body?.id, body?.enabled)
+      if (!entry.enabled) await invalidateExtension(entry.id)
+      send(res, 200, { ok: true, extension: await describeExtension(entry) })
+      return
+    }
+    if (url.pathname === PREFIX + '/extensions/export' && req.method === 'GET') {
+      const entry = (await extensionDirs()).get(url.searchParams.get('id'))
+      if (!entry || entry.retired) throw new HttpError(404, 'unknown or retired extension')
+      send(res, 200, { ok: true, archive: await exportExtension(await describeExtension(entry)) })
+      return
     }
     if (url.pathname === `${PREFIX}/pick-path`) {
       if (req.method !== 'POST') throw new HttpError(405, 'use POST')
@@ -410,12 +426,15 @@ async function handle(req, res) {
       }
       return
     }
-    if (url.pathname === `${PREFIX}/extensions/settings`) {
-      const id = extensionId(url.searchParams.get('id'))
+    if (req.method !== 'DELETE' && url.pathname === `${PREFIX}/extensions/settings`) {
+      const id = url.searchParams.get('id')
       if (id === null) throw new HttpError(400, 'extension id required')
       const extension = (await extensionDirs()).get(id)
       if (extension === undefined) throw new HttpError(404, 'unknown extension ' + id)
+      if (extension.retired) throw new HttpError(409, 'retired extension')
       const file = path.join(extension.path, 'settings.json')
+      const info = await lstat(file).catch(e => { if (e.code !== 'ENOENT') throw e })
+      if (info && (!info.isFile() || info.nlink > 1)) throw new HttpError(400, 'invalid settings file')
       if (req.method === 'GET') {
         let values = {}
         try {
@@ -441,18 +460,17 @@ async function handle(req, res) {
           else if (Array.isArray(value) && value.every((item) => typeof item === 'string')) values[key] = value
         }
         await mkdir(extension.path, { recursive: true })
-        const tmp = file + '.tmp'
-        await writeFile(tmp, JSON.stringify(values, null, 2) + String.fromCharCode(10), 'utf8')
+        const tmp = file + '.' + randomUUID()
+        await writeFile(tmp, JSON.stringify(values, null, 2) + '\n', { flag: 'wx' })
         await rename(tmp, file)
         // The extension's host module is cached by version: drop it so new settings are used.
-        await settleExtensionLoad(id)
-        await disposeExtensionHost(id)
+        await invalidateExtension(id)
         send(res, 200, { ok: true, values })
         return
       }
       throw new HttpError(405, 'use GET or PUT')
     }
-    if (url.pathname === `${PREFIX}/extensions/order`) {
+    if (req.method !== 'DELETE' && url.pathname === `${PREFIX}/extensions/order`) {
       if (req.method !== 'PUT') throw new HttpError(405, 'use PUT')
       const body = await readJson(req)
       const requested = Array.isArray(body?.order) ? body.order.filter((id) => typeof id === 'string') : null
@@ -460,11 +478,12 @@ async function handle(req, res) {
       send(res, 200, { ok: true, order: await writeExtensionOrder(requested) })
       return
     }
-    const extensionMatch = /^\/node-canvas\/extensions\/([A-Za-z0-9_\-\u4e00-\u9fa5]+)$/.exec(url.pathname)
+    const extensionMatch = /^\/node-canvas\/extensions\/([^/]+)$/.exec(url.pathname)
     if (extensionMatch !== null) {
       if (req.method !== 'DELETE') throw new HttpError(405, 'use DELETE')
-      const removed = await removeExtension(decodeURIComponent(extensionMatch[1]))
-      if (removed !== true) throw new HttpError(404, 'unknown extension')
+      const id = decodeURIComponent(extensionMatch[1])
+      await unregisterExtension(id)
+      await invalidateExtension(id)
       send(res, 200, { ok: true })
       return
     }
@@ -475,62 +494,53 @@ async function handle(req, res) {
       if (rel === null) throw new HttpError(400, 'invalid path')
       const extension = (await extensionDirs()).get(id)
       if (extension === undefined) throw new HttpError(404, 'unknown extension ' + id)
+      if (!extension.enabled) throw new HttpError(404, 'disabled extension')
       const type = EXTENSION_FILE_TYPES[path.extname(rel).toLowerCase()]
       if (type === undefined) throw new HttpError(400, 'unsupported file type')
-      const root = path.resolve(extension.path)
-      const file = path.resolve(root, rel)
-      if (file.startsWith(root + path.sep) !== true) throw new HttpError(400, 'invalid path')
-      let content
-      try {
-        content = await readFile(file)
-      } catch {
-        throw new HttpError(404, 'file not found')
-      }
+      const content = await sourceFile(extension.path, rel, (await describeExtension(extension)).icon)
       res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' })
       res.end(content)
       return
     }
     if (url.pathname === `${PREFIX}/programs`) {
       if (req.method !== 'GET') throw new HttpError(405, 'use GET')
-      send(res, 200, { ok: true, programs: await executor.listPrograms() })
+      send(res, 200, { ok: true, programs: [...(await catalog()).types.keys()] })
       return
     }
     if (url.pathname === `${PREFIX}/runs`) {
       if (req.method !== 'GET') throw new HttpError(405, 'use GET')
-      send(res, 200, { ok: true, runs: executor.list() })
+      send(res, 200, { ok: true, runs: networks.list() })
       return
     }
     if (url.pathname === `${PREFIX}/run`) {
       if (req.method !== 'POST') throw new HttpError(405, 'use POST')
       const body = await readJson(req)
-      try {
-        send(res, 200, {
-          ok: true,
-          runId: await executor.start(body.prompt, { workflow: body.workflow }),
-        })
-      } catch (error) {
-        if (error instanceof ExecutionError) throw new HttpError(400, error.message)
-        throw error
-      }
+      send(res, 200, { ok: true, runId: await networks.start(localWorkflows, body) })
       return
     }
-    const runMatch = /^\/node-canvas\/run\/([0-9a-f-]+)(\/cancel)?$/.exec(url.pathname)
+    const runMatch = /^\/node-canvas\/run\/([0-9a-f-]+)(?:\/(cancel|action))?$/.exec(url.pathname)
     if (runMatch !== null) {
-      const runId = runMatch[1]
-      if (runMatch[2] !== undefined) {
+      const [, runId, action] = runMatch
+      if (action !== undefined) {
         if (req.method !== 'POST') throw new HttpError(405, 'use POST')
-        send(res, 200, { ok: true, cancelled: executor.cancel(runId) })
+        if (action === 'action') {
+          const body = await readJson(req)
+          const result = await networks.call(runId, body?.nodeId, body?.action, body?.payload)
+          send(res, 200, { ok: true, result })
+          return
+        }
+        send(res, 200, { ok: true, cancelled: networks.cancel(runId) })
         return
       }
       if (req.method !== 'GET') throw new HttpError(405, 'use GET')
-      const state = executor.state(runId)
+      const state = networks.state(runId)
       if (state === null) throw new HttpError(404, 'unknown run ' + runId)
       send(res, 200, { ok: true, run: state })
       return
     }
     throw new HttpError(404, `unknown route: ${url.pathname}`)
   } catch (error) {
-    const status = error instanceof HttpError ? error.status : 500
+    const status = error instanceof ExtensionError || error instanceof HttpError || error instanceof WorkflowError ? error.status : 500
     send(res, status, {
       ok: false,
       error: error instanceof Error ? error.message : String(error),
@@ -544,17 +554,29 @@ async function handle(req, res) {
  * effect on the next request.
  */
 export async function loadExtensionHost(extension) {
-  if (pluginClosing === true) return null
+  if (pluginClosing || extension.retired || extension.enabled === false) return null
   // Captured before the first await. Reading the file version yields at least once, and a settings
   // save, a removal or a plugin unload that lands in that window must still be able to invalidate
   // this load; capturing afterwards would adopt the bumped generation and resurrect the extension.
   const generation = extensionGeneration(extension.id)
   const stale = () => extensionGeneration(extension.id) !== generation
   pendingLoadCounts.set(extension.id, (pendingLoadCounts.get(extension.id) ?? 0) + 1)
+  try {
+    return await loadHostVersion(extension, stale)
+  } finally {
+    const remaining = (pendingLoadCounts.get(extension.id) ?? 1) - 1
+    if (remaining > 0) pendingLoadCounts.set(extension.id, remaining)
+    else pendingLoadCounts.delete(extension.id)
+  }
+}
+
+async function loadHostVersion(extension, stale) {
   const file = path.join(extension.path, 'host.mjs')
   let version = 0
   try {
-    version = (await stat(file)).mtimeMs
+    const info = await lstat(file)
+    if (!info.isFile()) return null
+    version = info.mtimeMs
   } catch {
     return null
   }
@@ -597,7 +619,7 @@ export async function loadExtensionHost(extension) {
         id: extension.id,
         name: extension.name,
         // Bumped when the contract gains something an extension must know about.
-        apiVersion: 1,
+        apiVersion: 2,
         rootDir: extension.path,
         config: await readConfigFile(),
         route: (method, routePath, handler) => {
@@ -633,9 +655,6 @@ export async function loadExtensionHost(extension) {
     return await settleLoad(operation, stale)
   } finally {
     if (extensionHostLoads.get(extension.id) === operation) extensionHostLoads.delete(extension.id)
-    const remaining = (pendingLoadCounts.get(extension.id) ?? 1) - 1
-    if (remaining > 0) pendingLoadCounts.set(extension.id, remaining)
-    else pendingLoadCounts.delete(extension.id)
   }
 }
 
@@ -727,75 +746,6 @@ async function readConfigFile() {
   }
 }
 
-/** A folder that behaves as an extension: a manifest, node definitions, or node programs. */
-async function looksLikeExtension(dir) {
-  for (const candidate of ['extension.json', 'pack.json', 'nodes']) {
-    try {
-      if (await stat(path.join(dir, candidate)) !== undefined) return true
-    } catch {
-      // Try the next marker.
-    }
-  }
-  return false
-}
-
-function extensionId(value) {
-  const slug = String(value ?? '').trim().toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-  return slug === '' ? null : slug.slice(0, 48)
-}
-
-/**
- * The registry file holds two things: where external extensions live, and the user's stacking
- * order (highest priority first). Bundled extensions are not in the list but are still ordered.
- */
-async function readExtensionsFile() {
-  try {
-    const raw = JSON.parse(await readFile(EXTENSIONS_FILE, 'utf8'))
-    const extensions = Array.isArray(raw.extensions)
-      ? raw.extensions.filter((entry) => entry !== null && typeof entry === 'object'
-        && typeof entry.id === 'string' && typeof entry.path === 'string')
-      : []
-    const order = Array.isArray(raw.order)
-      ? raw.order.filter((id) => typeof id === 'string' && id !== '')
-      : []
-    return { extensions, order }
-  } catch {
-    return { extensions: [], order: [] }
-  }
-}
-
-async function writeExtensionsFile(state) {
-  await writeFile(EXTENSIONS_FILE, JSON.stringify({ extensions: state.extensions, order: state.order }, null, 2), 'utf8')
-}
-
-async function readExtensionRegistry() {
-  return (await readExtensionsFile()).extensions
-}
-
-async function writeExtensionRegistry(list) {
-  const state = await readExtensionsFile()
-  await writeExtensionsFile({ ...state, extensions: list })
-}
-
-/** Reorder ids: keep the user's order first, then whatever is still missing, alphabetically. */
-function applyExtensionOrder(ids, order) {
-  const ranked = []
-  for (const id of order) {
-    if (ids.includes(id) && ranked.includes(id) !== true) ranked.push(id)
-  }
-  return [...ranked, ...ids.filter((id) => ranked.includes(id) !== true).sort()]
-}
-
-async function writeExtensionOrder(order) {
-  const state = await readExtensionsFile()
-  const ids = [...(await extensionDirs()).keys()]
-  const next = applyExtensionOrder(ids, order)
-  await writeExtensionsFile({ ...state, order: next })
-  return next
-}
-
 async function describeExtension(entry) {
   let present = false
   let hasPack = false
@@ -811,9 +761,11 @@ async function describeExtension(entry) {
       hasPack = false
     }
   }
-  const manifest = await readManifest(entry.path)
-  const name = typeof manifest.name === 'string' && manifest.name !== '' ? manifest.name : entry.name
-  const client = typeof manifest.client === 'string' && manifest.client !== '' ? manifest.client : null
+  const manifest = await readManifest(entry.path).catch(() => null) ?? {}
+  if (Array.isArray(manifest.packs) && manifest.packs.length) hasPack = true
+  const pack = !manifest.name && hasPack ? await readManifest(entry.path, 'pack.json').catch(() => null) : null
+  const name = typeof manifest.name === 'string' && manifest.name !== '' ? manifest.name : pack?.name ?? entry.name
+  const client = entry.enabled && /\.m?js$/i.test(manifest.client) ? safeExtensionPath(manifest.client) : null
   // A square icon is optional; it only has to be a relative path to an image.
   const icon = typeof manifest.icon === 'string' ? safeExtensionPath(manifest.icon) : null
   // A short blurb for the hover tooltip; long manifests must not produce a wall of text.
@@ -832,12 +784,10 @@ async function describeExtension(entry) {
     }
   }
   return {
-    id: entry.id,
+    ...entry,
     name: typeof name === 'string' && name !== '' ? name : entry.id,
     description: description === '' ? null : description,
     version: Math.round(version),
-    path: entry.path,
-    origin: entry.origin ?? 'path',
     present,
     hasPack,
     client,
@@ -913,145 +863,14 @@ function settingsFields(raw) {
   return fields
 }
 
-/** Normalise a path an extension asked to be served from its own folder; null when unsafe. */
-function safeExtensionPath(value) {
-  const relative = String(value).replace(/\\/g, '/')
-  if (relative === '' || relative.startsWith('/') || /^[A-Za-z]:/.test(relative)) return null
-  if (relative.split('/').includes('..')) return null
-  return relative
-}
-
 async function listExtensions() {
-  const state = await readExtensionsFile()
-  const out = []
-  for (const entry of (await extensionDirs()).values()) out.push(await describeExtension(entry))
-  const ranked = applyExtensionOrder(out.map((entry) => entry.id), state.order)
-  const byId = new Map(out.map((entry) => [entry.id, entry]))
-  return { extensions: ranked.map((id) => byId.get(id)), order: ranked }
-}
-
-/**
- * Every extension: the registered ones plus the folders shipped under `extensions/` (which are
- * on by default and disappear with their folder).
- */
-async function extensionDirs() {
-  const out = new Map()
-  for (const entry of await readExtensionRegistry()) {
-    out.set(entry.id, { id: entry.id, path: entry.path, origin: entry.origin ?? 'path', name: entry.name })
-  }
-  let entries = []
-  try {
-    entries = await readdir(EXTENSIONS_DIR, { withFileTypes: true })
-  } catch {
-    entries = []
-  }
-  for (const entry of entries) {
-    if (entry.isDirectory() !== true) continue
-    if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue
-    if (out.has(entry.name)) continue
-    out.set(entry.name, { id: entry.name, path: path.join(EXTENSIONS_DIR, entry.name), origin: 'bundled' })
-  }
-  return out
-}
-
-async function registerExtension(dir, origin) {
-  const list = await readExtensionRegistry()
-  const manifest = await readManifest(dir)
-  const id = extensionId(manifest.id ?? manifest.name) ?? extensionId(path.basename(dir))
-    ?? 'extension-' + Date.now().toString(36)
-  const entry = { id, path: dir, origin, name: manifest.name ?? id }
-  const next = list.filter((item) => item.id !== id && item.path !== dir)
-  next.push(entry)
-  await writeExtensionRegistry(next)
-  return describeExtension(entry)
-}
-
-async function readManifest(dir) {
-  try {
-    const raw = JSON.parse(await readFile(path.join(dir, 'extension.json'), 'utf8'))
-    return raw !== null && typeof raw === 'object' && Array.isArray(raw) !== true ? raw : {}
-  } catch {
-    return {}
-  }
-}
-
-/** Strip a single shared top-level folder from uploaded paths, so `pack/nodes/x.mjs` → `nodes/x.mjs`. */
-function commonTop(paths) {
-  const tops = new Set()
-  for (const value of paths) {
-    const slash = value.indexOf('/')
-    if (slash < 0) return ''
-    tops.add(value.slice(0, slash))
-  }
-  return tops.size === 1 ? [...tops][0] : ''
-}
-
-async function installExtension(body) {
-  const source = body !== null && typeof body === 'object' ? body : {}
-  if (typeof source.path === 'string' && source.path.trim() !== '') {
-    const dir = path.resolve(source.path.trim())
-    let info
-    try {
-      info = await stat(dir)
-    } catch {
-      throw new HttpError(400, '文件夹不存在：' + dir)
-    }
-    if (info.isDirectory() !== true) throw new HttpError(400, '不是一个文件夹：' + dir)
-    if ((await looksLikeExtension(dir)) !== true) {
-      throw new HttpError(400, '该文件夹里没有 extension.json、pack.json 或 nodes/')
-    }
-    return registerExtension(dir, 'path')
-  }
-
-  if (Array.isArray(source.files) !== true || source.files.length === 0) {
-    throw new HttpError(400, 'body needs { path } or { files }')
-  }
-  if (source.files.length > MAX_EXTENSION_FILES) throw new HttpError(413, '文件过多')
-  const files = []
-  let total = 0
-  for (const file of source.files) {
-    if (file === null || typeof file !== 'object') continue
-    const relative = typeof file.path === 'string' ? file.path.replace(/\\/g, '/') : ''
-    if (relative === '' || relative.startsWith('/') || /^[A-Za-z]:/.test(relative)
-      || relative.split('/').includes('..')) {
-      throw new HttpError(400, '非法文件路径：' + relative)
-    }
-    const text = typeof file.text === 'string' ? file.text : ''
-    const bytes = Buffer.byteLength(text, 'utf8')
-    if (bytes > MAX_EXTENSION_FILE_BYTES) throw new HttpError(413, '文件过大：' + relative)
-    total += bytes
-    if (total > MAX_EXTENSION_TOTAL_BYTES) throw new HttpError(413, '拓展包过大')
-    files.push({ path: relative, text })
-  }
-
-  const top = commonTop(files.map((file) => file.path))
-  const named = extensionId(source.name) ?? extensionId(top) ?? 'extension-' + Date.now().toString(36)
-  const dir = path.join(EXTENSIONS_DIR, named)
-  for (const file of files) {
-    const relative = top === '' ? file.path : file.path.slice(top.length + 1)
-    if (relative === '') continue
-    const target = path.join(dir, relative)
-    if (target.startsWith(dir + path.sep) !== true) throw new HttpError(400, '非法文件路径：' + file.path)
-    await mkdir(path.dirname(target), { recursive: true })
-    await writeFile(target, file.text, 'utf8')
-  }
-  if ((await looksLikeExtension(dir)) !== true) {
-    throw new HttpError(400, '拓展包里没有 extension.json、pack.json 或 nodes/')
-  }
-  return registerExtension(dir, 'upload')
-}
-
-async function removeExtension(id) {
-  const list = await readExtensionRegistry()
-  const entry = list.find((item) => item.id === id)
-  if (entry === undefined) return false
-  await settleExtensionLoad(id)
-  await disposeExtensionHost(id)
-  await writeExtensionRegistry(list.filter((item) => item.id !== id))
-  if (path.resolve(entry.path).startsWith(path.resolve(EXTENSIONS_DIR) + path.sep)) {
-    await rm(entry.path, { recursive: true, force: true }).catch(() => {})
-  }
-  return true
+  const removed = new Map()
+  const entries = await extensionDirs(removed)
+  const removedBuiltins = await Promise.all([...removed.values()].map(async entry => {
+    const { id, name } = await describeExtension(entry)
+    return { id, name }
+  }))
+  return { extensions: await Promise.all([...entries.values()].map(describeExtension)), order: [...entries.keys()], removedBuiltins }
 }
 
 /** Every directory under `packs/` becomes one pack entry, sorted by id. */
@@ -1070,6 +889,7 @@ async function readPacks() {
   }
   // Registered and bundled extensions contribute their own node definitions.
   for (const extension of (await extensionDirs()).values()) {
+    if (!extension.enabled) continue
     try {
       if ((await stat(path.join(extension.path, 'pack.json'))).isFile() !== true) continue
     } catch {
@@ -1101,6 +921,15 @@ async function readPack(id, dir = path.join(PACKS_DIR, id)) {
     return { id, name: id, nodes: [], error: `pack.json 不是合法 JSON：${error.message}` }
   }
   const pack = normalizePack(id, raw)
+  if (id === 'comfyui-sdcpp' || id === 'comfyui-core') {
+    const config = await readConfigFile()
+    if (id === 'comfyui-sdcpp' && typeof config?.sdCppRoot === 'string' && config.sdCppRoot.trim()) {
+      pack.modelsRoot = config.sdCppRoot.trim()
+    }
+    if (id === 'comfyui-core' && typeof config?.outputDir === 'string' && config.outputDir.trim()) {
+      pack.outputRoot = config.outputDir.trim()
+    }
+  }
   await attachPrograms(dir, pack.nodes)
   applyNodeOptions(pack.nodes, await readNodeOptions(dir))
   return pack
@@ -1390,85 +1219,23 @@ async function readJson(req) {
   }
 }
 
-/** A workflow name that is safe as a file name; null when it is not. */
-function workflowName(value) {
-  const name = String(value ?? '').trim()
-  if (name === '' || name.length > 64) return null
-  if (/[\\/:*?"<>|]/.test(name)) return null
-  if (/[\u0000-\u001f]/.test(name)) return null
-  if (name.startsWith('.') || name.endsWith('.') || name.endsWith(' ')) return null
-  return name
-}
+const localWorkflows = createWorkflowStorage(WORKFLOWS_DIR, 'local', writeWorkflow, wireCodec)
+// Only the bundled Mixed adapter imports this fixed-directory store. setup(api) stays unchanged.
+export const mixedWorkflows = createWorkflowStorage(path.join(EXTENSIONS_DIR, 'mixed', 'workflows'), 'mixed', writeWorkflow)
 
-async function listWorkflows() {
-  let entries
+/** Stage a complete document beside the destination. Creating via hard link
+ * refuses an existing target even if another writer just created it. */
+async function writeWorkflow(target, bytes, create) {
+  const staged = target + '.new-' + randomUUID()
   try {
-    entries = await readdir(WORKFLOWS_DIR, { withFileTypes: true })
-  } catch {
-    return []
-  }
-  const workflows = []
-  for (const entry of entries) {
-    if (entry.isFile() !== true || entry.name.endsWith('.json') !== true) continue
-    try {
-      const info = await stat(path.join(WORKFLOWS_DIR, entry.name))
-      workflows.push({ name: entry.name.slice(0, -5), bytes: info.size, mtime: info.mtimeMs })
-    } catch {
-      // A file that vanished mid-listing is simply skipped.
-    }
-  }
-  workflows.sort((left, right) => right.mtime - left.mtime)
-  return workflows
-}
-
-/**
- * The canvas document saved under this name, or null when there is none. `home` is the library the
- * document belongs to: recorded in the file since v4, and local for anything written before that.
- */
-async function readWorkflow(name) {
-  let raw
-  try {
-    raw = await readFile(path.join(WORKFLOWS_DIR, name + '.json'), 'utf8')
-  } catch {
-    return null
-  }
-  let parsed
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return null
-  }
-  if (parsed === null || typeof parsed !== 'object') return null
-  const graph = parsed.graph !== null && typeof parsed.graph === 'object' ? parsed.graph : parsed
-  const home = typeof parsed.home === 'string' && parsed.home !== '' ? parsed.home : 'local'
-  return { graph, home }
-}
-
-async function writeWorkflow(name, graph, home) {
-  await mkdir(WORKFLOWS_DIR, { recursive: true })
-  // v4: the document remembers the library it belongs to, so a save can never move it by accident.
-  const document = {
-    format: 'node-canvas-workflow',
-    version: 4,
-    name,
-    home: typeof home === 'string' && home !== '' ? home : 'local',
-    graph,
-  }
-  const target = path.join(WORKFLOWS_DIR, name + '.json')
-  // Written beside the target and renamed over it, so a crash, a full disk or a second window can
-  // never leave half a document where a workflow used to be.
-  const staged = target + '.new-' + process.pid + '-' + Date.now()
-  await writeFile(staged, JSON.stringify(document, null, 2), 'utf8')
-  await rename(staged, target)
-}
-
-/** Remove a saved workflow; false when there was nothing to remove. */
-async function deleteWorkflowFile(name) {
-  try {
-    await unlink(path.join(WORKFLOWS_DIR, name + '.json'))
-    return true
-  } catch {
-    return false
+    await writeFile(staged, bytes, { flag: 'wx' })
+    if (create) await link(staged, target)
+    else await rename(staged, target)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new WorkflowError(409, 'A workflow with that name already exists')
+    throw error
+  } finally {
+    await unlink(staged).catch(() => {})
   }
 }
 

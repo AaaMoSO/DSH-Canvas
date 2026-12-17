@@ -1,0 +1,102 @@
+{
+  "name": "双向连接",
+  "nodes": [
+    {
+      "type": "WireAsk",
+      "title": "发送并等待回复",
+      "ports": [
+        {
+          "name": "通道",
+          "side": "right"
+        }
+      ],
+      "fields": [
+        {
+          "name": "内容",
+          "type": "STRING",
+          "default": "你好，Canvas"
+        }
+      ],
+      "description": "连接「回复一次」的通道。一条线发送内容并接收回复。"
+    },
+    {
+      "type": "WireReply",
+      "title": "回复一次",
+      "ports": [
+        {
+          "name": "通道"
+        }
+      ],
+      "fields": [
+        {
+          "name": "前缀",
+          "type": "STRING",
+          "default": "收到："
+        }
+      ],
+      "description": "连接「发送并等待回复」，从同一条线返回带前缀的消息。"
+    },
+    {
+      "type": "WirePulse",
+      "title": "持续计数",
+      "ports": [
+        {
+          "name": "计数",
+          "side": "right"
+        }
+      ],
+      "fields": [
+        {
+          "name": "间隔毫秒",
+          "type": "INT",
+          "min": 10,
+          "max": 60000,
+          "step": 10,
+          "default": 500
+        }
+      ],
+      "description": "连接「持续观察」，按间隔发送计数，点停止结束。"
+    },
+    {
+      "type": "WireWatch",
+      "title": "持续观察",
+      "ports": [
+        {
+          "name": "数据"
+        }
+      ],
+      "width": 230,
+      "height": 142,
+      "description": "连接「持续计数」，在节点下方查看最新值。"
+    },
+    {
+      "type": "WireRelay",
+      "title": "转发与反馈",
+      "ports": [
+        {
+          "name": "接收"
+        },
+        {
+          "name": "转发",
+          "side": "right"
+        }
+      ],
+      "fields": [
+        {
+          "name": "初始消息",
+          "type": "STRING",
+          "default": ""
+        },
+        {
+          "name": "间隔毫秒",
+          "type": "INT",
+          "min": 10,
+          "max": 60000,
+          "default": 250,
+          "step": 10
+        }
+      ],
+      "description": "把「转发」连回本节点的「接收」，填写初始消息后运行。留空会等待其他端点发来消息。"
+    }
+  ]
+}

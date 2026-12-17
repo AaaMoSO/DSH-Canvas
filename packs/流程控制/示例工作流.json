@@ -1,0 +1,523 @@
+{
+  "format": "node-canvas-workflow",
+  "version": 4,
+  "name": "条件合并和有限循环示例",
+  "home": "local",
+  "graph": {
+    "nodes": [
+      {
+        "id": "start",
+        "type": "NCValue",
+        "x": 0,
+        "y": 240,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "数值常量",
+        "widgets": {
+          "value": 0
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "FLOAT"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:number",
+            "name": "number",
+            "type": "NUMBER"
+          }
+        ]
+      },
+      {
+        "id": "loop",
+        "type": "NCLoop",
+        "x": 260,
+        "y": 190,
+        "w": 380,
+        "h": 260,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "有限循环",
+        "widgets": {
+          "count": 5,
+          "body": "{\"nodes\":[{\"id\":\"add\",\"type\":\"NCAdd\",\"inputs\":{\"value\":{\"ref\":\"$value\"},\"delta\":1}},{\"id\":\"end\",\"type\":\"NCCompare\",\"inputs\":{\"value\":{\"ref\":\"add\"},\"op\":\">=\",\"reference\":3}}],\"result\":{\"ref\":\"add\"},\"until\":{\"ref\":\"end\"}}"
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "*"
+          },
+          {
+            "id": "i:count",
+            "name": "count",
+            "type": "INT"
+          },
+          {
+            "id": "i:body",
+            "name": "body",
+            "type": "STRING"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:result",
+            "name": "result",
+            "type": "*"
+          },
+          {
+            "id": "o:iterations",
+            "name": "iterations",
+            "type": "NUMBER"
+          }
+        ]
+      },
+      {
+        "id": "compare",
+        "type": "NCCompare",
+        "x": 700,
+        "y": 70,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "比较数值",
+        "widgets": {
+          "op": ">=",
+          "reference": 3
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "NUMBER"
+          },
+          {
+            "id": "i:op",
+            "name": "op",
+            "type": "COMBO"
+          },
+          {
+            "id": "i:reference",
+            "name": "reference",
+            "type": "FLOAT"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:condition",
+            "name": "condition",
+            "type": "BOOLEAN"
+          }
+        ]
+      },
+      {
+        "id": "branch",
+        "type": "NCIf",
+        "x": 950,
+        "y": 235,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "条件分支",
+        "widgets": {},
+        "inputs": [
+          {
+            "id": "i:condition",
+            "name": "condition",
+            "type": "BOOLEAN"
+          },
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "*"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:yes",
+            "name": "yes",
+            "type": "*"
+          },
+          {
+            "id": "o:no",
+            "name": "no",
+            "type": "*"
+          }
+        ]
+      },
+      {
+        "id": "yes",
+        "type": "NCAdd",
+        "x": 1200,
+        "y": 100,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "数值增量",
+        "widgets": {
+          "delta": 10
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "NUMBER"
+          },
+          {
+            "id": "i:delta",
+            "name": "delta",
+            "type": "FLOAT"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:result",
+            "name": "result",
+            "type": "NUMBER"
+          }
+        ]
+      },
+      {
+        "id": "no",
+        "type": "NCAdd",
+        "x": 1200,
+        "y": 365,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "数值增量",
+        "widgets": {
+          "delta": -10
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "NUMBER"
+          },
+          {
+            "id": "i:delta",
+            "name": "delta",
+            "type": "FLOAT"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:result",
+            "name": "result",
+            "type": "NUMBER"
+          }
+        ]
+      },
+      {
+        "id": "merge",
+        "type": "NCMerge",
+        "x": 1440,
+        "y": 240,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "互斥合并",
+        "widgets": {},
+        "inputs": [
+          {
+            "id": "i:a",
+            "name": "a",
+            "type": "*"
+          },
+          {
+            "id": "i:b",
+            "name": "b",
+            "type": "*"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:value",
+            "name": "value",
+            "type": "*"
+          }
+        ]
+      },
+      {
+        "id": "write",
+        "type": "NCSet",
+        "x": 1680,
+        "y": 240,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "写变量",
+        "widgets": {
+          "name": "result"
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "*"
+          },
+          {
+            "id": "i:name",
+            "name": "name",
+            "type": "STRING"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:saved",
+            "name": "saved",
+            "type": "*"
+          }
+        ]
+      },
+      {
+        "id": "read",
+        "type": "NCGet",
+        "x": 1920,
+        "y": 240,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "读变量",
+        "widgets": {
+          "name": "result"
+        },
+        "inputs": [
+          {
+            "id": "i:after",
+            "name": "after",
+            "type": "*"
+          },
+          {
+            "id": "i:name",
+            "name": "name",
+            "type": "STRING"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:value",
+            "name": "value",
+            "type": "*"
+          }
+        ]
+      },
+      {
+        "id": "sub",
+        "type": "NCSubflow",
+        "x": 2160,
+        "y": 190,
+        "w": 380,
+        "h": 260,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "计算子流程",
+        "widgets": {
+          "body": "{\"nodes\":[{\"id\":\"add\",\"type\":\"NCAdd\",\"inputs\":{\"value\":{\"ref\":\"$value\"},\"delta\":1}}],\"result\":{\"ref\":\"add\"}}"
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "*"
+          },
+          {
+            "id": "i:body",
+            "name": "body",
+            "type": "STRING"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:result",
+            "name": "result",
+            "type": "*"
+          }
+        ]
+      },
+      {
+        "id": "result",
+        "type": "NCSet",
+        "x": 2590,
+        "y": 240,
+        "w": 200,
+        "h": 150,
+        "origin": "local:流程控制",
+        "mode": 0,
+        "title": "最终结果",
+        "widgets": {
+          "name": "answer"
+        },
+        "inputs": [
+          {
+            "id": "i:value",
+            "name": "value",
+            "type": "*"
+          },
+          {
+            "id": "i:name",
+            "name": "name",
+            "type": "STRING"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:saved",
+            "name": "saved",
+            "type": "*"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "id": "l0",
+        "from": [
+          "start",
+          "o:number"
+        ],
+        "to": [
+          "loop",
+          "i:value"
+        ]
+      },
+      {
+        "id": "l1",
+        "from": [
+          "loop",
+          "o:result"
+        ],
+        "to": [
+          "compare",
+          "i:value"
+        ]
+      },
+      {
+        "id": "l2",
+        "from": [
+          "compare",
+          "o:condition"
+        ],
+        "to": [
+          "branch",
+          "i:condition"
+        ]
+      },
+      {
+        "id": "l3",
+        "from": [
+          "loop",
+          "o:result"
+        ],
+        "to": [
+          "branch",
+          "i:value"
+        ]
+      },
+      {
+        "id": "l4",
+        "from": [
+          "branch",
+          "o:yes"
+        ],
+        "to": [
+          "yes",
+          "i:value"
+        ]
+      },
+      {
+        "id": "l5",
+        "from": [
+          "branch",
+          "o:no"
+        ],
+        "to": [
+          "no",
+          "i:value"
+        ]
+      },
+      {
+        "id": "l6",
+        "from": [
+          "yes",
+          "o:result"
+        ],
+        "to": [
+          "merge",
+          "i:a"
+        ]
+      },
+      {
+        "id": "l7",
+        "from": [
+          "no",
+          "o:result"
+        ],
+        "to": [
+          "merge",
+          "i:b"
+        ]
+      },
+      {
+        "id": "l8",
+        "from": [
+          "merge",
+          "o:value"
+        ],
+        "to": [
+          "write",
+          "i:value"
+        ]
+      },
+      {
+        "id": "l9",
+        "from": [
+          "write",
+          "o:saved"
+        ],
+        "to": [
+          "read",
+          "i:after"
+        ]
+      },
+      {
+        "id": "l10",
+        "from": [
+          "read",
+          "o:value"
+        ],
+        "to": [
+          "sub",
+          "i:value"
+        ]
+      },
+      {
+        "id": "last",
+        "from": [
+          "sub",
+          "o:result"
+        ],
+        "to": [
+          "result",
+          "i:value"
+        ]
+      }
+    ],
+    "groups": [],
+    "extra": {},
+    "config": {}
+  }
+}

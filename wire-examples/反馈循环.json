@@ -1,0 +1,60 @@
+{
+  "format": "canvas-wire",
+  "version": 1,
+  "instances": [
+    {
+      "id": "relay",
+      "type": "WireRelay",
+      "settings": {
+        "初始消息": "Canvas",
+        "间隔毫秒": 250
+      }
+    }
+  ],
+  "connections": [
+    [
+      [
+        "relay",
+        "转发"
+      ],
+      [
+        "relay",
+        "接收"
+      ]
+    ]
+  ],
+  "layout": {
+    "nodes": [
+      {
+        "id": "relay",
+        "origin": "local:wire-basic",
+        "title": "转发与反馈",
+        "x": 240,
+        "y": 140,
+        "w": 248,
+        "h": 164,
+        "mode": 0,
+        "color": null,
+        "inputs": [
+          {
+            "id": "i:接收",
+            "name": "接收",
+            "type": "*"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "o:转发",
+            "name": "转发",
+            "type": "*"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "id": "wire-1"
+      }
+    ]
+  }
+}

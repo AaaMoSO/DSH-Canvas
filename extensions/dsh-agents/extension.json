@@ -1,0 +1,8 @@
+{
+  "id": "dsh-agents",
+  "name": "DSH Agents · 对话调用",
+  "client": "./client.mjs",
+  "version": "1.8.0",
+  "description": "在选定的 DSH 对话中发送一次请求，等待最终回复正文并交给下游。",
+  "icon": "./icon.svg"
+}

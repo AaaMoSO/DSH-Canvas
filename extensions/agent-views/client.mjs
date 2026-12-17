@@ -1,13 +1,12 @@
 /**
  * Agent 相关节点的界面，集中在一个拓展里：
  *
+ * - Agent 调用（AgentCall）：按需加载当前实例的对话，并保存所选会话 ID；
  * - 文件存放区（AgentFiles）：拖文件进来，得到宿主绝对路径记录；
  * - 回复呈现区（AgentReply）：显示这一轮 api调用节点收到的正文，可滚动、可复制；
  * - 数字透传（NumberPass）：显示这一轮收到的数字。
  *
- * 三个视图都是画布渲染时直接调用的普通函数，不用 hook；数据来自运行状态
- * （helpers.run() / helpers.runInput(name)）和控件本身，视图只负责画。
- * 合成一个拓展是为了少占一个插件位置：三个视图共享同一份注册。
+ * 视图均是画布渲染时直接调用的普通函数，不用 hook。
  */
 
 /**
@@ -22,6 +21,29 @@
  * 注意：节点视图是在画布组件渲染过程中被直接调用的，不是独立组件实例，**不能用 React hook**
  * ——hook 的调用顺序会随节点数量变化错位，整个面板会崩。所有状态都放模块级表里，交互靠 DOM。
  */
+
+/** 节点的完成状态独立于整条工作流。跳过时附上可用的工作流结果。 */
+function nodeStatus(run) {
+  switch (run?.status) {
+    case 'pending': return '等待调度…'
+    case 'waiting_resource': return '等待资源…'
+    case 'running': return '运行中…'
+    case 'retrying': return '正在重试…'
+    case 'done': return '已完成'
+    case 'skipped':
+      if (run.runStatus === 'error') return '已跳过 · 工作流出错'
+      if (run.runStatus === 'cancelled') return '已跳过 · 工作流已取消'
+      return '已跳过'
+    case 'error': return run.error ? '运行失败 · ' + run.error : '运行失败'
+    case 'cancelled': return '已取消'
+    default: return '还没有运行'
+  }
+}
+
+function visibleInput(helpers, run, name) {
+  // 失败、重试、跳过的节点不能把已经到达的输入显示成结果。
+  return run?.status === 'running' || run?.status === 'done' ? helpers.runInput?.(name) : undefined
+}
 
 const FILES_WIDGET = 'files'
 const ROW_H = 26
@@ -56,16 +78,55 @@ function writePaths(setWidget, paths) {
   setWidget(FILES_WIDGET, paths.join('\n'))
 }
 
+/**
+ * 统一的 Assets 视觉：只用宿主主题别名（层、描边、文字、品牌色），同一套字号层次。
+ * 不读内核样式表，也不复制其他扩展的样式；几何由各视图的固定高度决定，这里只改外观。
+ */
+const FONT = { body: '13px', aux: '12px' }
+const STYLE_ID = 'nc-agent-views-style'
+
+/**
+ * 悬停、按下和焦点无法写成内联样式，放进一个自己的样式表；内联样式优先，
+ * 所以这些规则带 !important。卸载时清除当前实例的样式。
+ */
+function ensureStyle() {
+  if (typeof document === 'undefined') return
+  const css = `
+.nc-av-btn, .nc-av-copy { transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
+.nc-av-btn:disabled, .nc-av-copy:disabled { cursor: default; opacity: 0.6; }
+.nc-av-btn:hover:not(:disabled):not([data-active="true"]) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, var(--dsw-alias-bg-layer-2)) !important; border-color: var(--dsw-alias-border-l1) !important; }
+.nc-av-btn:active:not(:disabled):not([data-active="true"]) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--dsw-alias-bg-layer-2)) !important; }
+.nc-av-copy:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, var(--dsw-alias-bg-layer-2)) !important; border-color: var(--dsw-alias-brand-primary) !important; }
+.nc-av-btn:focus-visible, .nc-av-copy:focus-visible, .nc-av-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.nc-av-select { transition: border-color 120ms ease, background-color 120ms ease; }
+.nc-av-select:hover:not(:disabled) { border-color: var(--dsw-alias-border-l1) !important; }
+.nc-av-drop { transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease; }
+.nc-av-drop:hover { border-color: var(--dsw-alias-brand-primary) !important; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 7%, var(--dsw-alias-bg-layer-2)) !important; color: var(--dsw-alias-label-primary) !important; }
+.nc-av-row { transition: background-color 120ms ease, border-color 120ms ease; }
+.nc-av-row:hover:not([data-selected="true"]) { background: var(--dsw-alias-bg-layer-1) !important; }
+.nc-av-row[data-selected="true"]:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent) !important; }
+.nc-av-input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary) !important; outline-offset: -2px; border-radius: 4px; }
+`
+  // Each setup owns its sheet, including when two extension loads overlap.
+  const style = document.createElement('style')
+  style.dataset.extensionStyle = STYLE_ID
+  style.textContent = css
+  document.head.appendChild(style)
+  return () => style.remove()
+}
+
+/** 紧凑的节点内控件：层底色、描边与品牌色；悬停、按下和焦点由上面的类补上。 */
 const buttonStyle = (active) => ({
   flex: 1,
   height: '22px',
+  padding: '0 8px',
   font: 'inherit',
-  fontSize: '11px',
+  fontSize: FONT.aux,
   fontWeight: active ? 600 : 400,
   background: active
-    ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent)'
-    : 'transparent',
-  border: '1px solid ' + (active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'),
+    ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, var(--dsw-alias-bg-layer-1))'
+    : 'var(--dsw-alias-bg-layer-2)',
+  border: '1px solid ' + (active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'),
   borderRadius: '6px',
   color: active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-primary)',
   cursor: 'pointer',
@@ -137,6 +198,7 @@ function registerFileView(api) {
 
       const dropZone = h('div', {
         key: 'drop',
+        className: 'nc-av-drop',
         style: {
           flex: '0 0 38%',
           display: 'flex',
@@ -144,12 +206,12 @@ function registerFileView(api) {
           justifyContent: 'center',
           textAlign: 'center',
           padding: '6px',
-          border: '1px dashed var(--dsw-alias-border-l3)',
+          border: '1px dashed var(--dsw-alias-border-l2)',
           borderRadius: '8px',
-          background: 'color-mix(in srgb, var(--dsw-alias-label-secondary) 6%, transparent)',
+          background: 'var(--dsw-alias-bg-layer-2)',
           color: 'var(--dsw-alias-label-secondary)',
-          fontSize: '11px',
-          lineHeight: '15px',
+          fontSize: FONT.aux,
+          lineHeight: '18px',
           cursor: 'copy',
           userSelect: 'none',
           whiteSpace: 'pre-line',
@@ -178,17 +240,19 @@ function registerFileView(api) {
         const selected = state.selected === index
         return h('div', {
           key: 'row:' + index + ':' + path,
+          className: 'nc-av-row',
+          'data-selected': selected ? 'true' : 'false',
           style: {
             display: 'flex',
             alignItems: 'center',
             height: ROW_H + 'px',
             padding: '0 6px',
             borderRadius: '6px',
-            border: '1px solid ' + (selected ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'),
+            border: '1px solid ' + (selected ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'),
             background: selected
-              ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent)'
+              ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent)'
               : 'transparent',
-            fontSize: '11px',
+            fontSize: FONT.body,
             color: 'var(--dsw-alias-label-primary)',
             overflow: 'hidden',
           },
@@ -197,6 +261,7 @@ function registerFileView(api) {
           },
         }, h('input', {
           key: 'path',
+          className: 'nc-av-input',
           // The list reads as file names; focusing a row turns it into the editable full path.
           defaultValue: basename(path),
           readOnly: state.selecting === true,
@@ -208,7 +273,7 @@ function registerFileView(api) {
             height: '20px',
             padding: '0 2px',
             font: 'inherit',
-            fontSize: '11px',
+            fontSize: FONT.body,
             background: 'transparent',
             border: 'none',
             outline: 'none',
@@ -253,9 +318,9 @@ function registerFileView(api) {
           flexDirection: 'column',
           gap: '3px',
           padding: '3px',
-          border: '1px dashed var(--dsw-alias-border-l3)',
+          border: '1px solid var(--dsw-alias-border-l1)',
           borderRadius: '8px',
-          background: 'color-mix(in srgb, var(--dsw-alias-label-secondary) 4%, transparent)',
+          background: 'var(--dsw-alias-bg-layer-2)',
         },
       }, rows.length === 0
         ? h('div', {
@@ -265,7 +330,7 @@ function registerFileView(api) {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              fontSize: '11px',
+              fontSize: FONT.aux,
               color: 'var(--dsw-alias-label-secondary)',
             },
           }, '还没有记录')
@@ -278,6 +343,8 @@ function registerFileView(api) {
         h('button', {
           key: 'pick',
           type: 'button',
+          className: 'nc-av-btn',
+          'data-active': state.selecting ? 'true' : 'false',
           style: buttonStyle(state.selecting),
           onClick: () => {
             state.selecting = state.selecting !== true
@@ -289,6 +356,7 @@ function registerFileView(api) {
         h('button', {
           key: 'remove',
           type: 'button',
+          className: 'nc-av-btn',
           style: buttonStyle(false),
           onClick: () => {
             if (state.selected === null || state.selected >= paths.length) {
@@ -306,6 +374,7 @@ function registerFileView(api) {
         h('button', {
           key: 'clear',
           type: 'button',
+          className: 'nc-av-btn',
           style: buttonStyle(false),
           onClick: () => {
             if (paths.length === 0) return
@@ -317,19 +386,21 @@ function registerFileView(api) {
         }, '清空'),
       ])
 
+      const run = helpers.run?.()
+      const label = `当前 ${paths.length} 条` + (run ? ' · ' + nodeStatus(run) : '')
       const status = h('div', {
-        key: 'status',
+        key: 'status', title: label,
         style: {
-          display: 'flex',
-          alignItems: 'center',
+          overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', lineHeight: '20px',
           height: '20px',
           padding: '0 8px',
           borderRadius: '6px',
-          border: '1px solid var(--dsw-alias-border-l2)',
-          fontSize: '10px',
-          color: 'var(--dsw-alias-label-secondary)',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          background: 'var(--dsw-alias-bg-layer-2)',
+          fontSize: FONT.aux,
+          color: run?.status === 'error' ? 'var(--dsw-alias-status-danger)' : 'var(--dsw-alias-label-secondary)',
         },
-      }, paths.length === 0 ? '当前 0 条' : '当前 ' + paths.length + ' 条')
+      }, label)
 
       return h('div', {
         style: { display: 'flex', gap: '8px', height: '186px', padding: '0 2px' },
@@ -356,20 +427,15 @@ function registerReplyView(api) {
     minHeight: 152,
     render({ React, node, helpers, notify }) {
       const h = React.createElement
-      const run = typeof helpers.run === 'function' ? helpers.run() : null
-      const text = typeof helpers.runInput === 'function' ? helpers.runInput('text') : undefined
+      const run = helpers.run?.()
+      const text = visibleInput(helpers, run, 'text')
       const shown = typeof text === 'string' ? text : ''
-      const status = run === null ? 'idle' : run.status
-
+      const status = run?.status ?? 'idle'
       const label = status === 'running'
         ? (shown === '' ? '等待回复…' : '回复中…')
-        : status === 'error'
-          ? '运行失败'
-          : status === 'cancelled'
-            ? '已取消'
-            : status === 'done'
-              ? (shown === '' ? '已完成，但没有收到正文' : '已完成 · ' + shown.length + ' 字')
-              : '还没有运行'
+        : status === 'done'
+          ? (shown === '' ? '已完成，但没有收到正文' : '已完成 · ' + shown.length + ' 字')
+          : nodeStatus(run)
 
       /** Clipboard first; the canvas runs in a browser shell, so keep a textarea fallback. */
       const copy = () => {
@@ -415,7 +481,8 @@ function registerReplyView(api) {
             overflow: 'hidden',
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
-            fontSize: '10px',
+            fontSize: FONT.aux,
+            lineHeight: '18px',
             color: status === 'error'
               ? 'var(--dsw-alias-status-danger)'
               : 'var(--dsw-alias-label-secondary)',
@@ -424,6 +491,7 @@ function registerReplyView(api) {
         h('button', {
           key: 'copy',
           type: 'button',
+          className: 'nc-av-copy',
           title: '复制回复',
           'aria-label': '复制回复',
           disabled: shown === '',
@@ -433,10 +501,10 @@ function registerReplyView(api) {
             height: '20px',
             padding: '0 8px',
             font: 'inherit',
-            fontSize: '10px',
+            fontSize: FONT.aux,
             borderRadius: '6px',
-            border: '1px solid var(--dsw-alias-border-l2)',
-            background: 'transparent',
+            border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-2)',
             color: shown === '' ? 'var(--dsw-alias-label-tertiary)' : 'var(--dsw-alias-label-primary)',
             cursor: shown === '' ? 'default' : 'pointer',
           },
@@ -451,21 +519,19 @@ function registerReplyView(api) {
           overflowY: 'auto',
           padding: '8px',
           boxSizing: 'border-box',
-          border: '1px dashed var(--dsw-alias-border-l3)',
+          border: '1px solid var(--dsw-alias-border-l1)',
           borderRadius: '8px',
-          background: 'color-mix(in srgb, var(--dsw-alias-label-secondary) 4%, transparent)',
-          fontSize: '12px',
+          background: 'var(--dsw-alias-bg-layer-2)',
+          fontSize: FONT.body,
           lineHeight: '1.6',
           color: shown === '' ? 'var(--dsw-alias-label-tertiary)' : 'var(--dsw-alias-label-primary)',
           whiteSpace: 'pre-wrap',
           overflowWrap: 'anywhere',
           userSelect: 'text',
         },
-      }, shown === ''
-        ? (status === 'running'
-            ? '等 api调用节点这一轮结束…'
-            : '还没有收到回复。运行工作流后，api调用节点返回的正文会显示在这里。')
-        : shown)
+      }, shown || (status === 'running'
+        ? '等 api调用节点这一轮结束…'
+        : status === 'idle' ? '还没有收到回复。运行工作流后，api调用节点返回的正文会显示在这里。' : label))
 
       return h('div', {
         style: { display: 'flex', flexDirection: 'column', gap: '6px', height: '152px', padding: '0 2px' },
@@ -488,31 +554,28 @@ function registerNumberView(api) {
     minHeight: 118,
     render({ React, node, helpers }) {
       const h = React.createElement
-      const run = typeof helpers.run === 'function' ? helpers.run() : null
-      const value = typeof helpers.runInput === 'function' ? helpers.runInput('value') : undefined
-      const status = run === null ? 'idle' : run.status
+      const run = helpers.run?.()
+      const value = visibleInput(helpers, run, 'value')
+      const status = run?.status ?? 'idle'
       const shown = value === undefined
         ? '—'
         : (typeof value === 'number' ? String(value) : JSON.stringify(value))
       const label = status === 'running'
         ? (value === undefined ? '等待输入…' : '运行中…')
-        : status === 'error'
-          ? '运行失败'
-          : status === 'cancelled'
-            ? '已取消'
-            : status === 'done'
-              ? (value === undefined ? '已完成，没有收到数字' : '已完成 · ' + typeof value)
-              : '还没有运行'
+        : status === 'done'
+          ? (value === undefined ? '已完成，没有收到数字' : '已完成 · ' + typeof value)
+          : nodeStatus(run)
 
       const statusBar = h('div', {
-        key: 'status',
+        key: 'status', title: label,
         style: {
           height: '18px',
           flex: 'none',
           overflow: 'hidden',
           textOverflow: 'ellipsis',
           whiteSpace: 'nowrap',
-          fontSize: '10px',
+          fontSize: FONT.aux,
+          lineHeight: '18px',
           color: status === 'error'
             ? 'var(--dsw-alias-status-danger)'
             : 'var(--dsw-alias-label-secondary)',
@@ -528,9 +591,9 @@ function registerNumberView(api) {
           alignItems: 'center',
           justifyContent: 'center',
           boxSizing: 'border-box',
-          border: '1px dashed var(--dsw-alias-border-l3)',
+          border: '1px solid var(--dsw-alias-border-l1)',
           borderRadius: '8px',
-          background: 'color-mix(in srgb, var(--dsw-alias-label-secondary) 4%, transparent)',
+          background: 'var(--dsw-alias-bg-layer-2)',
           fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
           fontSize: '22px',
           fontWeight: 600,
@@ -546,8 +609,76 @@ function registerNumberView(api) {
   })
 }
 
+/** 用户主动刷新后才读取目录。工作流只保存 sessionId，保留原有手填端点能力。 */
+function registerAgentView(api) {
+  let sessions = []
+  let loading = false
+  const view = {
+    minHeight: 64,
+    render({ React, helpers, setWidget, getWidget, notify }) {
+      const h = React.createElement
+      const target = String(getWidget('agent') ?? '').trim()
+      const run = helpers.run?.()
+      const label = nodeStatus(run)
+      const selected = sessions.find(item => item.sessionId === target || item.endpoint === target)
+      const refresh = async () => {
+        if (loading) return
+        loading = true
+        helpers.redraw?.()
+        try {
+          const response = await fetch('/conversation-api/sessions', {
+            cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(20000),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || !payload?.ok || !Array.isArray(payload.sessions)) {
+            throw new Error(payload?.error ?? '请检查 Conversation API 插件')
+          }
+          sessions = payload.sessions.filter(item => typeof item?.sessionId === 'string' && item.sessionId)
+          if (!sessions.length) notify('没有可用的未归档对话')
+        } catch (error) {
+          sessions = []
+          notify('读取对话失败：' + error.message)
+        } finally {
+          loading = false
+          helpers.redraw?.()
+        }
+      }
+      return h('div', {
+        style: { width: '100%', minWidth: 0, fontSize: FONT.aux, paddingTop: '4px', color: 'var(--dsw-alias-label-secondary)' },
+      }, [
+        h('div', { key: 'picker', style: { display: 'flex', gap: '4px' } }, [
+          h('select', {
+            key: 'session', 'aria-label': '目标对话', value: selected?.sessionId ?? '',
+            disabled: loading || !sessions.length,
+            className: 'nc-av-select',
+            style: { flex: 1, minWidth: 0, height: '22px', boxSizing: 'border-box', padding: '0 6px', font: 'inherit', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '6px' },
+            onChange: event => { if (event.currentTarget.value) setWidget('agent', event.currentTarget.value) },
+          }, [h('option', { key: '', value: '', disabled: true }, sessions.length ? '选择目标对话' : '先点右侧加载'),
+            ...sessions.map(item => h('option', { key: item.sessionId, value: item.sessionId, title: item.cwd },
+              (item.running ? '运行中 · ' : '') + (item.title || '未命名') + ' · ' + item.sessionId.slice(-8))),
+          ]),
+          h('button', { key: 'refresh', type: 'button', className: 'nc-av-btn', disabled: loading, onClick: refresh,
+            style: { ...buttonStyle(false), flex: 'none' },
+          }, loading ? '加载中…' : sessions.length ? '刷新' : '加载对话'),
+        ]),
+        h('div', { key: 'status', title: label, style: {
+          marginTop: '4px', lineHeight: '16px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+          color: run?.status === 'error' ? 'var(--dsw-alias-status-danger)' : 'inherit',
+        } }, label),
+        h('div', { key: 'note', title: selected?.cwd ?? '', style: { lineHeight: '16px' } },
+          '取消或超时只停止等待，对话可能继续。'),
+      ])
+    },
+  }
+  api.registerNodeView({ ...view, type: 'AgentCall' })
+  api.registerNodeView({ ...view, type: 'AgentIterate' })
+  api.registerNodeView({ ...view, type: 'AgentBatch' })
+}
+
 export function setup(api) {
+  registerAgentView(api)
   registerFileView(api)
   registerReplyView(api)
   registerNumberView(api)
+  return ensureStyle()
 }

@@ -1,52 +1,45 @@
-# DSH Canvas — a ComfyUI-shaped infinite canvas for DeepSeek Harness
+# DSH Canvas 1.8 · 双向连接与统一拓展
 
-A DSH client plugin: an infinite node canvas in the sidebar. Nodes, ports and workflows are
-ComfyUI-shaped, but the runtime is our own Node executor — and a running ComfyUI can be used as a
-remote execution backend when you need its node pack.
+从侧栏打开 Canvas。节点库里可直接混用各个已启用的节点包，来源只用于识别和搜索。工作流库统一管理连接图。右上角拼图菜单中的齿轮打开设置。在「拓展管理」里新建或导入拓展，选择左侧的拓展名称可配置参数、启停或导出。
 
-## What it does
+- [拓展创作与接口](EXTENSIONS.md) 介绍创建、链接、分享、停用及开发接口。
+- [连接和节点视图](WIRE.md) 介绍节点程序、端点、React 卡片与工作流格式。
 
-- **Infinite canvas**: create nodes, wire ports, marquee/zoom/pan, groups, undo, minimap.
-- **Node packs**: the plugin ships empty — the Local library is whatever you put in `packs/`
-  (see [Writing a node pack](#writing-a-node-pack)). A workflow stores types, widget values and
-  each node's origin. A newly created executable node pins its program and control schema into the
-  workflow; an older node is pinned once it is opened while its pack is still available. A pinned
-  The reply area shows what its node was handed: while a run is in flight it says so, and when the
-  run ends it shows the text, its length and a copy button. Views read that from the run state
-  (`helpers.run()` / `helpers.runInput(name)`), so nothing is duplicated into the graph.
-  Dropping files on a node stores absolute host paths: a drag that carries no host path (for example
-  an image dragged out of a chat message) is first copied into the plugin's inbox, so a view never
-  records a name the conversation API cannot read.
-  copy is imported from a `data:` URL, which has no directory and is an ES module: only `import`
-  of `node:` builtins, `import.meta`, and literal specifiers qualify. Relative, package or computed
-  imports, raw `require(...)`, `createRequire` and `import.meta.resolve` keep the node a pack
-  reference, and the canvas says so when such a node is created. Opening a file audits the pinned
-  copies it already carries: a copy that cannot run is dropped (the node falls back to its pack, or
-  reads as unrunnable when the pack is gone) and the canvas reports how many. The node menu's
-  "从节点库刷新" rebuilds a node from its current definition (ports, controls, concurrency and
-  resource) while keeping its title, geometry and values by widget name; links to dropped ports or
-  to ports whose type changed are removed and counted.
-- **Ownership**: every node records the pack that produced it — `origin`, written when the node
-  is created and, for a file that predates the field, once when it is first opened. Values are
-  `local:<pack>` or `remote:<pack>`. The canvas kind (local / remote / mixed) is the set of its
-  nodes' origins and a node's definition comes from its own pack, so a type that two packs both
-  declare is never a guess: a node whose pack is missing shows no shape instead of another pack's.
-- **Workflows**: save / save as / export / rename / delete, plus a status pill that tells whether
-  the canvas still equals its saved copy. Two things are kept apart: a document's **home** is the
-  library that created it — fixed for its lifetime, never shown, and what decides where it is
-  saved; what it is **made of** (local / remote / mixed) is read from the nodes' origins and is
-  what the corner capsule reports. Moving a document between libraries is a rebuild plus a delete,
-  never a reassignment. A workflow opened from a backend's list lives on that backend: saving
-  writes the backend's own file and keeps no local copy, so the two libraries never drift apart.
-- **Extensions**: capability packages that enhance the plugin (workflow formats, node views,
-  toolbar actions, panels, hover cards, execution backends). Drag a folder into the puzzle menu to
-  register one; order them by dragging, top wins. See [extensions/README.md](extensions/README.md).
-- **Extension settings**: the gear under the puzzle menu's plus opens a settings window with an
-  index of extensions on the left and the selected form on the right. A package declares its
-  fields in its own `extension.json` (values only the user knows, such as the ComfyUI folder and
-  its Python); the canvas writes them into that package's `settings.json`. Path fields get a
-  browse button (the canvas' own folder browser when the desktop app has no native picker), and
-  a package may attach `validate` rules that the form checks before saving.
+以下内容仅用于查阅旧版实现，当前设计台不加载旧版 Mixed 和 ComfyUI 映射入口。
+
+## DSH Canvas 1.5.0 使用说明
+
+在 DSH 左侧栏打开 **DSH Canvas**，选择本地、Mixed 或 ComfyUI 工作流库。新建或导入工作流后，先命名保存，再点击工具栏的 **运行**。首次运行也可以直接点击运行并输入新名称。工具栏显示当前库、工作流名与未保存状态。请先核对工作流和节点来源，外部文件可能含有可执行的 JavaScript 程序。
+
+### 界面与扩展边界
+
+工具栏的实心按钮用于运行，执行期间切换为停止。点击未保存状态可以保存工作流，发生保存冲突时可另存为。窄窗口的工具栏支持横向滚动。右键打开菜单后，可用方向键、Home 和 End 选择命令，Enter 执行，Esc 关闭并返回画布。
+
+内核负责工具栏、菜单、库列表、弹窗、节点外框与面板容器。扩展通过既有 API 注册内容。自绘视图在各自的扩展目录中维护，直接引用 DSH 的公开主题变量，卸载时释放自己的样式。内核和扩展均可在没有安装 DSH Assets 的情况下加载，实际读写资产时需要可用的资产库服务。
+
+### 先试一个无需模型的例子
+
+1. 在本地工作流库导入 [控制流示例](packs/流程控制/示例工作流.json)，命名并运行。
+2. 默认结果是 14。将比较数值节点的参考值改为 4 再运行，结果为 −6。想直接看到数值，把子流程输出连到“数字透传”。未命中的分支会标记为跳过。
+3. [流程控制说明](packs/流程控制/README.md) 包含变量、有限循环、互斥合并和计算子流程的连线方法。主图仍需无环。计算循环最多 100 轮，循环体只允许指定的纯计算节点。
+4. 运行中可暂停调度。已经启动的计算会继续，恢复后再调度后续节点。把需要人工确认的操作接在“人工审核”节点下游，工具栏会显示本次审核提示及通过、拒绝按钮。审核状态仅保存在当前宿主进程内。
+
+### 保存与恢复
+
+- 每个来源按工作流名称隔离历史和保存队列。首次保存不会覆盖同名文件，旧版本写入会报冲突。遇到冲突请先另存为，再比较两个版本。
+- 本地和 Mixed 保存时保留每个名字最近 30 份历史。历史位于对应工作流目录下的 .history/工作流名/。将其中的 JSON 文件导入到空白草稿并另存为新名称即可验证旧版本。ComfyUI 使用独立的版本校验和原子写入，重要工作流请保留原件。
+- 浏览器按来源和名称保留未保存草稿。恢复后自动保存暂停，请核对后手动保存或另存。浏览器存储有容量上限，看到保存错误请及时导出。ComfyUI 工作流只在手动保存时写回。
+- 本地和 Mixed 默认导出 Canvas 原生 v4 格式，保留来源、程序和控件。ComfyUI 使用自己的文件格式，无法无损恢复连线时拒绝写回。
+- 节点右键“从节点库刷新”可以按名称保留控件值并更新端口。仅对内容匹配的 1.4.3 旧程序，本次运行临时采用修正后的 AgentCall、SaveImage 或 sd.cpp 节点。工作流原件不被批量重写。要看到新增输出，请先另存副本，再刷新对应节点并检查连线。
+
+### Agent 与图像
+
+- 通过 Conversation API 选择目标会话，连接“提示词存放区”和可选文件。将正文接入“回复呈现区”，或经过“文本转提示词”及模板节点送给下一位 Agent。目标会话忙碌时，queue 等待空闲，同步 steer 报错。调用失败、附件缺失或回复不完整会停止相应任务。
+- “Agent 有限迭代”顺序执行 1 到 8 轮。默认 1 轮，后续模板用 {{previous}} 引用上一轮结果，支持 {{prompt}} 和 {{round}}。命中结束标记、被取消或发生错误时不再投递后续轮次。已提交的对话仍可能继续执行，请在目标会话确认。迭代节点依赖本地 Agent 节点包。
+- “Agent 文件批处理”把列表中的文件逐个投递到同一会话，默认上限为 1，可显式设置到 24。超过上限时整批不会发出。失败会停止后续投递，已完成的操作不会回滚。输出按顺序排列的 JSON 正文和请求元数据。
+- 运行后点击“运行详情”检查节点耗时、失败原因和运行日志。载入包含未知固化程序的工作流时，点击运行后可先检查源码。确认仅针对当次待执行内容。请只运行可信程序，该检查不提供系统权限隔离。
+- 图片保存节点提供图像、首张路径及全部文件路径列表。文件列表可连接 Agent。sd.cpp 使用本机配置，停止或重载不会按进程名批量结束其他实例。ComfyUI 仅关闭当前插件持有的服务实例。详见 [ComfyUI 扩展说明](extensions/comfyui/README.md)。
+- 静音节点不会执行。若下游仍依赖静音节点，先断开或取消静音。旁路需要唯一匹配的上游输入。运行状态显示等待资源、运行、重试、跳过和错误等阶段。最近 60 次运行只归档摘要，重启后无法恢复仍在执行的任务或回看全文。
 
 ## Install
 

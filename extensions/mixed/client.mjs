@@ -91,22 +91,28 @@ export function setup(api) {
       const payload = await call('/workflows/' + encodeURIComponent(name))
       return payload.document === undefined ? null : payload.document
     },
-    async writeWorkflow(name, document) {
-      await call('/workflows/' + encodeURIComponent(name), {
+    async writeWorkflow(name, document, { expectedRevision } = {}) {
+      const { revision } = await call('/workflows/' + encodeURIComponent(name), {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ document }),
+        body: JSON.stringify({ document, expectedRevision }),
+      })
+      return { revision }
+    },
+    async deleteWorkflow(name, { expectedRevision } = {}) {
+      await call('/workflows/' + encodeURIComponent(name), {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedRevision }),
       })
     },
-    async deleteWorkflow(name) {
-      await call('/workflows/' + encodeURIComponent(name), { method: 'DELETE' })
-    },
-    async renameWorkflow(from, to) {
-      await call('/workflows/' + encodeURIComponent(from) + '/rename', {
+    async renameWorkflow(from, to, { expectedRevision } = {}) {
+      const { revision } = await call('/workflows/' + encodeURIComponent(from) + '/rename', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ to }),
+        body: JSON.stringify({ to, expectedRevision }),
       })
+      return { revision }
     },
   })
 }

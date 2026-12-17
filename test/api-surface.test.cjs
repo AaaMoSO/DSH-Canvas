@@ -5,7 +5,7 @@ const { client, host, ok, eq, report } = require('./harness.cjs')
 
 /** The names of the properties in the object literal passed to `module.setup({...})`. */
 function setupKeys(source) {
-  const start = source.indexOf('module.setup({')
+  const start = source.search(/(?:module\.)?setup\(\{/)
   if (start < 0) throw new Error('no module.setup call')
   const open = source.indexOf('{', start)
   let depth = 0
@@ -42,13 +42,13 @@ function setupKeys(source) {
 
 const CLIENT_SURFACE = [
   'React', 'apiVersion', 'id', 'name',
-  'registerBackend', 'registerExtensionHover', 'registerNodeMenu', 'registerNodeView',
-  'registerPanel', 'registerSource', 'registerToolbarAction', 'registerWorkflowFormat',
+  'canvas', 'commands', 'documents', 'events', 'menus', 'nodes', 'notify', 'onDispose', 'panels', 'registerExtensionHover', 'registerNodeMenu', 'registerNodeView',
+  'registerPanel', 'registerToolbarAction', 'registerWorkflowFormat', 'settings', 'storage', 'toolbar', 'views',
 ]
 
 const HOST_SURFACE = ['apiVersion', 'config', 'id', 'log', 'name', 'rootDir', 'route']
 
-eq('the client hands extensions exactly this surface', setupKeys(client), CLIENT_SURFACE)
+eq('the client hands extensions exactly this surface', setupKeys(client), CLIENT_SURFACE.sort())
 eq('the host hands extensions exactly this surface', setupKeys(host), HOST_SURFACE)
 
 // Both halves must agree on the contract version an extension checks.
@@ -58,7 +58,7 @@ ok('both halves advertise the same api version', clientVersion !== null && clien
 
 // A returned disposer is honoured by both halves.
 ok('the host keeps a returned disposer', host.includes('dispose = returned'))
-ok('the client collects a returned disposer', client.includes('disposers.push(returned)'))
+ok('the client collects a returned disposer', client.includes('cleanup.push(returned)'))
 
 // AbortSignal.any (used per node) arrived in Node 20.3; say so instead of failing at runtime.
 const pkg = require('../package.json')

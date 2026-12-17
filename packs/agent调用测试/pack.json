@@ -1,0 +1,316 @@
+{
+  "name": "agent调用测试",
+  "nodes": [
+    {
+      "type": "AgentBatch",
+      "display_name": "Agent 文件批处理",
+      "category": "agent/invoke",
+      "width": 340,
+      "description": "每个文件向同一会话单独投递一次，按顺序返回 JSON 正文。请核对文件和数量，超出上限时不发送。失败立即停止后续投递。",
+      "inputs": [
+        {
+          "name": "files",
+          "type": "AGENT_FILES"
+        },
+        {
+          "name": "prompt",
+          "type": "PROMPT"
+        },
+        {
+          "name": "agent",
+          "type": "STRING",
+          "widget": true,
+          "default": ""
+        },
+        {
+          "name": "limit",
+          "type": "INT",
+          "widget": true,
+          "default": 1,
+          "min": 1,
+          "max": 24,
+          "step": 1
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "INT",
+          "widget": true,
+          "default": 600,
+          "min": 1,
+          "max": 3600,
+          "step": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "text",
+          "type": "TEXT"
+        },
+        {
+          "name": "metadata",
+          "type": "AGENT_META"
+        }
+      ]
+    },
+    {
+      "type": "AgentCall",
+      "display_name": "api调用节点",
+      "category": "agent/invoke",
+      "width": 320,
+      "description": "选择 DSH 对话，或在 agent 中填写端点 URL / sessionId。仅完整回复交给下游。超时或取消只停止等待，目标对话可能仍在执行。",
+      "inputs": [
+        { "name": "files", "type": "AGENT_FILES" },
+        { "name": "prompt", "type": "PROMPT" },
+        { "name": "mode", "type": "MODE" },
+        { "name": "agent", "type": "STRING", "widget": true, "default": "" },
+        { "name": "timeout_seconds", "type": "INT", "widget": true, "default": 600, "min": 1, "max": 3600, "step": 1 }
+      ],
+      "outputs": [
+        { "name": "text", "type": "TEXT" },
+        { "name": "metadata", "type": "AGENT_META" }
+      ]
+    },
+    {
+      "type": "AgentIterate",
+      "display_name": "Agent 有限迭代",
+      "category": "agent/invoke",
+      "width": 340,
+      "description": "主动运行后向同一会话依次投递 1–8 轮。首轮使用输入提示词和可选附件。后续模板必填 {{previous}}（前一轮正文），可加 {{round}}、{{prompt}}。回复包含 stop_marker 时提前结束，留空则运行指定轮数。超时按轮计算。",
+      "inputs": [
+        { "name": "files", "type": "AGENT_FILES" },
+        { "name": "prompt", "type": "PROMPT" },
+        { "name": "agent", "type": "STRING", "widget": true, "default": "" },
+        { "name": "rounds", "type": "INT", "widget": true, "default": 1, "min": 1, "max": 8, "step": 1 },
+        { "name": "stop_marker", "type": "STRING", "widget": true, "default": "" },
+        { "name": "timeout_seconds", "type": "INT", "widget": true, "default": 600, "min": 1, "max": 3600, "step": 1 },
+        { "name": "template", "type": "STRING", "widget": true, "multiline": true, "default": "请继续改进上一轮的回答：\n{{previous}}" }
+      ],
+      "outputs": [{ "name": "text", "type": "TEXT" }, { "name": "metadata", "type": "AGENT_META" }]
+    },
+    {
+      "type": "AgentTextToPrompt",
+      "display_name": "文本转提示词",
+      "category": "agent/compose",
+      "description": "将上游回复或字段原样传给下一位 Agent。",
+      "inputs": [{ "name": "text", "type": "TEXT" }],
+      "outputs": [{ "name": "prompt", "type": "PROMPT" }]
+    },
+    {
+      "type": "AgentTemplate",
+      "display_name": "提示词模板",
+      "category": "agent/compose",
+      "description": "用 {{text}}、{{context}} 引用两个文本输入，仅替换一次，不解释回复内的占位符。",
+      "inputs": [
+        { "name": "text", "type": "TEXT" },
+        { "name": "context", "type": "TEXT" },
+        { "name": "template", "type": "STRING", "multiline": true, "widget": true, "default": "请审阅以下内容：\n{{text}}" }
+      ],
+      "outputs": [{ "name": "prompt", "type": "PROMPT" }, { "name": "text", "type": "TEXT" }]
+    },
+    {
+      "type": "AgentExtract",
+      "display_name": "提取 JSON 字段",
+      "category": "agent/compose",
+      "description": "连接 JSON 正文或调用元数据（两者选一），按路径提取字段，如 items.0.title。路径留空输出整个 JSON。",
+      "inputs": [
+        { "name": "text", "type": "TEXT" },
+        { "name": "metadata", "type": "AGENT_META" },
+        { "name": "path", "type": "STRING", "widget": true, "default": "" }
+      ],
+      "outputs": [{ "name": "text", "type": "TEXT" }]
+    },
+    {
+      "type": "AgentFileList",
+      "display_name": "整理文件列表",
+      "category": "agent/compose",
+      "description": "合并两个文件列表和可选的路径文本（每行一个或 JSON 字符串数组）。请确认路径可信后再投递。",
+      "inputs": [
+        { "name": "files", "type": "AGENT_FILES" },
+        { "name": "more", "type": "AGENT_FILES" },
+        { "name": "text", "type": "TEXT" }
+      ],
+      "outputs": [{ "name": "files", "type": "AGENT_FILES" }, { "name": "paths", "type": "TEXT" }]
+    },
+    {
+      "type": "AgentFiles",
+      "display_name": "文件存放区",
+      "width": 360,
+      "height": 214,
+      "category": "agent/source",
+      "description": "一行一个文件路径（绝对路径，或相对目标对话的工作目录）。输出恰好是对话 API 的 files 字段。",
+      "inputs": [
+        {
+          "name": "files",
+          "type": "STRING",
+          "widget": true,
+          "multiline": true,
+          "hidden": true,
+          "default": ""
+        }
+      ],
+      "outputs": [
+        {
+          "name": "files",
+          "type": "AGENT_FILES"
+        }
+      ]
+    },
+    {
+      "type": "AgentPrompt",
+      "display_name": "提示词存放区",
+      "category": "agent/source",
+      "description": "要投递给那个对话的提示词。",
+      "inputs": [
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "widget": true,
+          "multiline": true,
+          "default": ""
+        }
+      ],
+      "outputs": [
+        {
+          "name": "prompt",
+          "type": "PROMPT"
+        }
+      ]
+    },
+    {
+      "type": "AgentMode",
+      "display_name": "模式选择区",
+      "category": "agent/source",
+      "description": "queue 在本地等待对话空闲再提交。同步 ask 无法插入正在执行的回合，steer 发现会话忙碌时将报错。",
+      "inputs": [
+        {
+          "name": "mode",
+          "type": "COMBO",
+          "widget": true,
+          "default": "queue",
+          "options": [
+            "queue",
+            "steer"
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "mode",
+          "type": "MODE"
+        }
+      ]
+    },
+    {
+      "type": "AgentReply",
+      "display_name": "回复呈现区",
+      "category": "agent/output",
+      "description": "承接 api调用节点的正文并显示在节点里：可滚动、可复制；运行中显示等待状态。",
+      "inputs": [
+        {
+          "name": "text",
+          "type": "TEXT"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "type": "NumberPlusOne",
+      "display_name": "数字加一",
+      "category": "number",
+      "description": "输入一个数字，先按「秒」等待，再输出输入值加一。value1 优先（常用来接初始值），没有 value1 时用 value2；两者都没有则输出空。",
+      "inputs": [
+        {
+          "name": "value1",
+          "type": "NUMBER"
+        },
+        {
+          "name": "value2",
+          "type": "NUMBER"
+        },
+        {
+          "name": "sleep",
+          "type": "FLOAT",
+          "widget": true,
+          "default": 2,
+          "min": 0,
+          "max": 600,
+          "step": 0.5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "value",
+          "type": "NUMBER"
+        }
+      ]
+    },
+    {
+      "type": "NumberPass",
+      "display_name": "数字透传",
+      "category": "number",
+      "description": "把输入的数字原样输出，并在节点里显示它。",
+      "inputs": [
+        {
+          "name": "value",
+          "type": "NUMBER"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "value",
+          "type": "NUMBER"
+        }
+      ]
+    },
+    {
+      "type": "InitialValue",
+      "display_name": "初始值",
+      "category": "number",
+      "description": "保存一个可修改的初始值，输出为数字。",
+      "inputs": [
+        {
+          "name": "value",
+          "type": "FLOAT",
+          "widget": true,
+          "default": 0,
+          "min": -1000000,
+          "max": 1000000,
+          "step": 0.5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "value",
+          "type": "NUMBER"
+        }
+      ]
+    },
+    {
+      "type": "ThresholdGate",
+      "display_name": "阈值比较",
+      "category": "number",
+      "description": "输入一个数字：大于「参考值」就原样输出，否则输出空。参考值可在节点里修改。",
+      "inputs": [
+        {
+          "name": "value",
+          "type": "NUMBER"
+        },
+        {
+          "name": "reference",
+          "type": "FLOAT",
+          "widget": true,
+          "default": 0,
+          "min": -1000000,
+          "max": 1000000,
+          "step": 0.5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "value",
+          "type": "NUMBER"
+        }
+      ]
+    }
+  ]
+}

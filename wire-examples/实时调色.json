@@ -1,0 +1,24 @@
+{
+  "format": "canvas-wire",
+  "version": 1,
+  "instances": [
+    { "id": "mixer", "type": "WireMixer", "settings": { "r": 89, "g": 106, "b": 255 } },
+    { "id": "palette", "type": "WirePalette", "settings": { "base": "#596AFF" } }
+  ],
+  "connections": [ [["mixer", "color"], ["palette", "color"]] ],
+  "layout": {
+    "nodes": [
+      {
+        "id": "mixer", "origin": "local:wire-studio", "title": "实时调色",
+        "x": 80, "y": 100, "w": 330, "h": 340, "mode": 0, "color": null,
+        "inputs": [], "outputs": [{ "id": "o:color", "name": "color", "type": "COLOR" }]
+      },
+      {
+        "id": "palette", "origin": "local:wire-studio", "title": "色板预览",
+        "x": 530, "y": 100, "w": 330, "h": 340, "mode": 0, "color": null,
+        "inputs": [{ "id": "i:color", "name": "color", "type": "COLOR" }], "outputs": []
+      }
+    ],
+    "links": [{ "id": "color-link" }]
+  }
+}

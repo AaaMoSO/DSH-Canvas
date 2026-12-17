@@ -84,6 +84,12 @@ async function execute() {
       origin: data.origin,
       runId: data.runId,
       workflow: data.workflow,
+      home: data.home,
+      lockNode: async (name) => {
+        const token = await request('lockNode', { name: String(name) })
+        if (token === null) return null
+        return () => send({ type: 'release', token })
+      },
       signal: controller.signal,
       config: data.config,
       workspace: data.workspace,

@@ -1,0 +1,79 @@
+{
+  "format": "canvas-wire",
+  "version": 1,
+  "instances": [
+    {
+      "id": "ask",
+      "type": "WireAsk",
+      "settings": {
+        "内容": "你好，Canvas"
+      }
+    },
+    {
+      "id": "reply",
+      "type": "WireReply",
+      "settings": {
+        "前缀": "收到："
+      }
+    }
+  ],
+  "connections": [
+    [
+      [
+        "reply",
+        "通道"
+      ],
+      [
+        "ask",
+        "通道"
+      ]
+    ]
+  ],
+  "layout": {
+    "nodes": [
+      {
+        "id": "ask",
+        "origin": "local:wire-basic",
+        "title": "发送并等待回复",
+        "x": 80,
+        "y": 140,
+        "w": 248,
+        "h": 164,
+        "mode": 0,
+        "color": null,
+        "inputs": [],
+        "outputs": [
+          {
+            "id": "o:通道",
+            "name": "通道",
+            "type": "*"
+          }
+        ]
+      },
+      {
+        "id": "reply",
+        "origin": "local:wire-basic",
+        "title": "回复一次",
+        "x": 480,
+        "y": 140,
+        "w": 248,
+        "h": 164,
+        "mode": 0,
+        "color": null,
+        "inputs": [
+          {
+            "id": "i:通道",
+            "name": "通道",
+            "type": "*"
+          }
+        ],
+        "outputs": []
+      }
+    ],
+    "links": [
+      {
+        "id": "wire-1"
+      }
+    ]
+  }
+}

@@ -5,15 +5,15 @@
  *   POST /convert   – turn a ComfyUI custom-node Python folder into a pack.json
  *   GET  /nodes     – ComfyUI's own `/object_info`, mapped to canvas node shapes
  *   POST /run       – submit a compiled prompt and follow it through `/history`
- *   POST /interrupt – stop whatever ComfyUI is running
+ *   POST /interrupt – cancel a specific prompt submitted by this host
  *
  * The canvas core knows nothing about any of this: it calls the routes the extension
  * registered, under `/node-canvas/ext/comfyui/…`.
  */
 import { execFile, spawn } from 'node:child_process'
 import { closeSync, openSync, readFileSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { registerWorkflows } from './workflows.mjs'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -40,8 +40,8 @@ async function baseUrl() {
   return url.replace(/\/+$/, '')
 }
 
-async function request(method, pathname, body) {
-  const base = await baseUrl()
+async function request(method, pathname, body, endpoint) {
+  const base = endpoint ?? await baseUrl()
   const config = await settings()
   const timeout = typeof config.timeoutMs === 'number' && config.timeoutMs > 0 ? config.timeoutMs : 30_000
   let response
@@ -197,6 +197,9 @@ function mapHistory(promptId, history) {
       })
     }
   }
+  if (status.status_str === 'interrupted' || status.messages?.some?.((m) => m?.[0] === 'execution_interrupted')) {
+    return { status: 'cancelled', images }
+  }
   if (status.status_str === 'error') {
     const failure = Array.isArray(status.messages)
       ? status.messages.find((message) => Array.isArray(message) && message[0] === 'execution_error')
@@ -220,7 +223,7 @@ async function cachedPacks() {
 }
 
 const SERVICE_LOG = path.join(HERE, 'comfyui-server.log')
-const SERVICE_STATE = path.join(HERE, 'service.json')
+// A PID or a port is not proof of ownership. Only a live ChildProcess may be stopped.
 // The host owns the boot lifecycle: the canvas only reads it, so leaving the panel (which
 // unmounts the client) cannot interrupt a start that is already running.
 let service = { child: null, pid: null, status: 'idle', startedAt: 0, error: null }
@@ -243,27 +246,29 @@ function logTail(bytes) {
   }
 }
 
-/** Start ComfyUI with the bundled Python, and wait until it answers. */
-async function adoptRunning() {
-  if (service.pid === null) {
-    const port = Number(new URL(await baseUrl()).port) || 8188
-    const pid = await pidOnPort(port)
-    if (pid !== null) service = { ...service, child: null, pid, adopted: true }
-  }
+function markReady() {
   service = { ...service, status: 'ready', error: null, startedAt: service.startedAt || Date.now() }
 }
 
-/** Spawn ComfyUI and return at once; readiness is reported through /service/status. */
+// Serialize start and stop even when multiple tabs toggled the service together.
+let serviceQueue = Promise.resolve()
+function changeService(action) {
+  const pending = serviceQueue.then(action)
+  serviceQueue = pending.catch(() => {})
+  return pending
+}
+
 async function startService() {
-  await restoreServiceState()
   if (await reachable()) {
-    await adoptRunning()
+    markReady()
     return { ok: true, alreadyRunning: true, pid: service.pid, status: service.status }
   }
-  if (service.status === 'starting' && service.child !== null) {
+  if (service.child !== null) {
+    if (service.status !== 'starting') throw new Error('已有 ComfyUI 子进程但服务未响应，请先停止该实例。')
     return { ok: true, starting: true, pid: service.pid, status: service.status, startedAt: service.startedAt }
   }
   const config = await settings()
+  if (config.autostart === false) throw new Error('未启用自动启动，请先启动 ComfyUI。')
   const root = typeof config.comfyuiRoot === 'string' ? config.comfyuiRoot : ''
   if (root === '') return { ok: false, error: 'settings.json 缺少 comfyuiRoot' }
   const python = typeof config.pythonExe === 'string' && config.pythonExe !== '' ? config.pythonExe : 'python'
@@ -282,10 +287,8 @@ async function startService() {
   }
   const startedAt = Date.now()
   service = { child, pid: child.pid ?? null, status: 'starting', startedAt, error: null }
-  await saveServiceState()
   child.on('exit', (code) => {
     if (service.child !== child) return
-    void saveServiceState()
     service = {
       ...service,
       child: null,
@@ -296,7 +299,7 @@ async function startService() {
   })
   child.on('error', (error) => {
     if (service.child !== child) return
-    service = { ...service, child: null, pid: null, status: 'failed', error: error instanceof Error ? error.message : String(error) }
+    service = { ...service, ...(child.pid ? {} : { child: null, pid: null }), status: 'failed', error: error.message }
   })
   // The wait runs here, not in the HTTP request: the response is already on its way back.
   void (async () => {
@@ -310,120 +313,86 @@ async function startService() {
       if (await reachable()) {
         if (service.child !== child) return
         service = { ...service, status: 'ready', error: null }
-        await saveServiceState()
         return
       }
     }
     if (service.child === child) {
       // A boot that never answers is a hang, not progress: release the VRAM and report it.
       const tail = logTail(1200)
-      service = { child: null, pid: null, status: 'failed', startedAt, error: 'ComfyUI 启动超时：' + tail }
-      await killPid(child.pid ?? 0)
-      await saveServiceState()
+      const message = 'ComfyUI 启动超时：' + tail
+      service = { ...service, status: 'failed', error: message }
+      try {
+        await stopOwnedChild(child)
+        if (!service.child && service.startedAt === startedAt) service = { ...service, status: 'failed', error: message }
+      } catch (error) {
+        if (service.child === child) service = { ...service, error: message + ' / ' + error.message }
+      }
     }
   })()
   return { ok: true, starting: true, pid: service.pid, status: service.status, startedAt }
 }
-function killPid(pid) {
-  return new Promise((resolve) => {
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 20_000 }, () => resolve())
-  })
-}
 
-/** Stop the instance this canvas started; somebody else's stays unless asked. */
-async function stopService() {
-  await restoreServiceState()
-  const config = await settings()
-  // Turning the service off means the resources are released; an instance this Host did not
-  // start still gets stopped unless the settings say otherwise.
-  const allowExternal = config.stopExternal !== false
-  if (service.pid === null) {
-    if (allowExternal && await reachable()) {
-      const pid = await pidOnPort(Number(new URL(await baseUrl()).port) || 8188)
-      if (pid !== null) {
-        await killPid(pid)
-        service = { child: null, pid: null, status: 'idle', startedAt: 0, error: null }
-        return { ok: true, stopped: true, external: true }
-      }
+function stopOwnedChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const done = (error) => {
+      clearTimeout(timer)
+      child.off('exit', exited)
+      child.off('error', done)
+      if (error) reject(error)
+      else resolve()
     }
-    service = { ...service, status: 'idle', startedAt: 0, error: null }
-    return { ok: true, stopped: false, reason: 'not running through this canvas' }
-  }
-  const pid = service.pid
+    const exited = () => done()
+    const timer = setTimeout(() => done(new Error('等待 ComfyUI 停止超时。')), 15000)
+    child.once('exit', exited)
+    child.once('error', done)
+    try {
+      if (!child.kill()) done(new Error('无法停止 ComfyUI 子进程。'))
+    } catch (error) { done(error) }
+  })
+}
+
+async function stopService() {
+  const child = service.child
+  if (child !== null) await stopOwnedChild(child)
   service = { child: null, pid: null, status: 'idle', startedAt: 0, error: null }
-  await killPid(pid)
-  await saveServiceState()
-  return { ok: true, stopped: true }
-}
-/** Is a process with this PID alive right now? */
-function pidAlive(pid) {
-  return new Promise((resolve) => {
-    execFile('tasklist', ['/FI', 'PID eq ' + String(pid), '/NH'], { timeout: 10_000 }, (error, stdout) => {
-      if (error !== null) {
-        resolve(false)
-        return
-      }
-      resolve(String(stdout).includes(String(pid)))
-    })
-  })
+  packCache = { at: 0, base: '', packs: null }
+  return { ok: true, stopped: child !== null, disconnected: child === null }
 }
 
-async function saveServiceState() {
-  try {
-    await writeFile(SERVICE_STATE, JSON.stringify(service), 'utf8')
-  } catch {
-    // The record is a convenience; losing it only costs automatic adoption.
+// Keep the submission endpoint pinned through queue inspection and cancellation. After
+// a Host restart ownership cannot be proved, so recovery may poll but must not interrupt.
+const submittedHere = new Map()
+function queueState(queue, id) {
+  if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue.queue_pending)) {
+    throw new Error('ComfyUI 队列响应无效，无法确认任务状态。')
   }
+  const running = queue.queue_running.some((item) => item?.[1] === id)
+  const pending = queue.queue_pending.some((item) => item?.[1] === id)
+  if (running && (queue.queue_running.length !== 1 || pending)) return 'ambiguous'
+  return running ? 'running' : pending ? 'pending' : 'absent'
 }
 
-/** Restore the record after a Host restart, adopting a process that is still booting. */
-async function restoreServiceState() {
-  if (service.pid !== null) return
-  let stored = null
-  try {
-    stored = JSON.parse(String(readFileSync(SERVICE_STATE)))
-  } catch {
-    stored = null
+async function cancelPrompt(id) {
+  const endpoint = submittedHere.get(id)
+  if (!endpoint || endpoint !== await baseUrl()) {
+    return { status: 409, body: { ok: false, error: '无法确认任务归属或服务已切换，未中断任务。' } }
   }
-  if (stored === null || typeof stored !== 'object' || typeof stored.pid !== 'number') return
-  if ((await pidAlive(stored.pid)) !== true) {
-    await rm(SERVICE_STATE, { force: true }).catch(() => {})
-    return
+  const inspect = async () => queueState(await request('GET', '/queue', undefined, endpoint), id)
+  const state = await inspect()
+  if (state === 'pending') await request('POST', '/queue', { delete: [id] }, endpoint)
+  else if (state === 'running') await request('POST', '/interrupt', { prompt_id: id }, endpoint)
+  else return { status: 409, body: { ok: false, error: '未找到该任务或有多个正在执行的任务，未中断。' } }
+  // A successful POST alone does not prove cancellation. In particular a pending job
+  // may start during deletion and must never cause an unrelated interrupt.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, 250))
+    if (await inspect() === 'absent') {
+      submittedHere.delete(id)
+      return { status: 200, body: { ok: true, promptId: id, cancelled: true } }
+    }
   }
-  service = {
-    child: null,
-    pid: stored.pid,
-    adopted: true,
-    status: stored.status === 'ready' ? 'ready' : 'starting',
-    startedAt: typeof stored.startedAt === 'number' ? stored.startedAt : Date.now(),
-    error: null,
-  }
-}
-
-/** The PID listening on a local port, via netstat (no extra dependency). */
-function pidOnPort(port) {
-  return new Promise((resolve) => {
-    execFile('netstat', ['-ano', '-p', 'tcp'], { timeout: 10_000 }, (error, stdout) => {
-      if (error !== null) {
-        resolve(null)
-        return
-      }
-      const suffix = ':' + port
-      for (const line of String(stdout).split(/\r?\n/)) {
-        const parts = line.trim().split(/\s+/)
-        if (parts.length < 5) continue
-        const local = parts[1]
-        if (parts[3] !== 'LISTENING') continue
-        if (local.endsWith(suffix) === false) continue
-        const pid = Number(parts[4])
-        if (Number.isFinite(pid) && pid > 0) {
-          resolve(pid)
-          return
-        }
-      }
-      resolve(null)
-    })
-  })
+  return { status: 409, body: { ok: false, error: '任务仍在队列中，尚未确认取消。' } }
 }
 
 export function setup(api) {
@@ -457,105 +426,7 @@ export function setup(api) {
     }
   })
 
-  // The edited graph is written where ComfyUI's own workflow list reads it, so the next start
-  // opens the current version instead of the one that was imported.
-  const workflowNameOf = (value) => String(value ?? '').trim()
-    .replace(/[\\/:*?"<>|]/g, '-')
-    .replace(/^\.+|\.+$/g, '')
-    .slice(0, 120)
-
-  api.route('POST', '/workflow/write', async ({ body }) => {
-    const config = await settings()
-    const root = typeof config.comfyuiRoot === 'string' ? config.comfyuiRoot : ''
-    if (root === '') return { status: 400, body: { ok: false, error: 'settings.json 缺少 comfyuiRoot' } }
-    const name = workflowNameOf(body !== null && typeof body === 'object' ? body.name : '')
-    if (name === '') return { status: 400, body: { ok: false, error: 'body.name is required' } }
-    const workflow = body !== null && typeof body === 'object' ? body.workflow : null
-    if (workflow === null || typeof workflow !== 'object' || Array.isArray(workflow.nodes) !== true) {
-      return { status: 400, body: { ok: false, error: 'body.workflow must be a ComfyUI workflow' } }
-    }
-    const dir = path.join(root, 'user', 'default', 'workflows')
-    const file = path.join(dir, name + '.json')
-    try {
-      await mkdir(dir, { recursive: true })
-      await writeFile(file, JSON.stringify(workflow, null, 2), 'utf8')
-      return { status: 200, body: { ok: true, name, file } }
-    } catch (error) {
-      return { status: 500, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
-    }
-  })
-
-  api.route('GET', '/workflow/read', async ({ query }) => {
-    const config = await settings()
-    const root = typeof config.comfyuiRoot === 'string' ? config.comfyuiRoot : ''
-    if (root === '') return { status: 400, body: { ok: false, error: 'settings.json 缺少 comfyuiRoot' } }
-    const name = workflowNameOf(query.get('name'))
-    if (name === '') return { status: 400, body: { ok: false, error: 'name is required' } }
-    try {
-      const text = await readFile(path.join(root, 'user', 'default', 'workflows', name + '.json'), 'utf8')
-      return { status: 200, body: { ok: true, name, text } }
-    } catch {
-      return { status: 404, body: { ok: false, error: 'workflow not found: ' + name } }
-    }
-  })
-
-  api.route('POST', '/workflow/rename', async ({ body }) => {
-    const config = await settings()
-    const root = typeof config.comfyuiRoot === 'string' ? config.comfyuiRoot : ''
-    if (root === '') return { status: 400, body: { ok: false, error: 'settings.json 缺少 comfyuiRoot' } }
-    const from = workflowNameOf(body !== null && typeof body === 'object' ? body.from : '')
-    const to = workflowNameOf(body !== null && typeof body === 'object' ? body.to : '')
-    if (from === '' || to === '') return { status: 400, body: { ok: false, error: 'from and to are required' } }
-    if (from === to) return { status: 200, body: { ok: true, name: to } }
-    const dir = path.join(root, 'user', 'default', 'workflows')
-    try {
-      await stat(path.join(dir, from + '.json'))
-    } catch {
-      return { status: 404, body: { ok: false, error: 'workflow not found: ' + from } }
-    }
-    try {
-      await stat(path.join(dir, to + '.json'))
-      return { status: 409, body: { ok: false, error: 'a workflow named ' + to + ' already exists' } }
-    } catch {
-      // The target is free.
-    }
-    try {
-      await rename(path.join(dir, from + '.json'), path.join(dir, to + '.json'))
-      return { status: 200, body: { ok: true, name: to } }
-    } catch (error) {
-      return { status: 500, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
-    }
-  })
-
-  api.route('POST', '/workflow/delete', async ({ body }) => {
-    const config = await settings()
-    const root = typeof config.comfyuiRoot === 'string' ? config.comfyuiRoot : ''
-    if (root === '') return { status: 400, body: { ok: false, error: 'settings.json 缺少 comfyuiRoot' } }
-    const name = workflowNameOf(body !== null && typeof body === 'object' ? body.name : '')
-    if (name === '') return { status: 400, body: { ok: false, error: 'body.name is required' } }
-    try {
-      await rm(path.join(root, 'user', 'default', 'workflows', name + '.json'), { force: true })
-      return { status: 200, body: { ok: true, name } }
-    } catch (error) {
-      return { status: 500, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
-    }
-  })
-
-  api.route('GET', '/workflow/list', async () => {
-    const config = await settings()
-    const root = typeof config.comfyuiRoot === 'string' ? config.comfyuiRoot : ''
-    if (root === '') return { status: 400, body: { ok: false, error: 'settings.json 缺少 comfyuiRoot' } }
-    const dir = path.join(root, 'user', 'default', 'workflows')
-    try {
-      const entries = await readdir(dir, { withFileTypes: true })
-      const names = entries.filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
-        .map((entry) => entry.name.slice(0, -5))
-        .sort()
-      return { status: 200, body: { ok: true, workflows: names, dir } }
-    } catch {
-      return { status: 200, body: { ok: true, workflows: [], dir } }
-    }
-  })
+  registerWorkflows(api, settings)
 
   api.route('GET', '/info', async () => ({
     status: 200,
@@ -584,9 +455,11 @@ export function setup(api) {
     }
     const clientId = typeof body.clientId === 'string' && body.clientId !== '' ? body.clientId : 'node-canvas'
     try {
-      const submitted = await request('POST', '/prompt', { prompt, client_id: clientId })
+      const endpoint = await baseUrl()
+      const submitted = await request('POST', '/prompt', { prompt, client_id: clientId }, endpoint)
       const promptId = typeof submitted?.prompt_id === 'string' ? submitted.prompt_id : null
-      if (promptId === null) return { status: 502, body: { ok: false, error: 'ComfyUI 没有返回 prompt_id' } }
+      if (!promptId?.trim()) return { status: 502, body: { ok: false, error: 'ComfyUI 没有返回 prompt_id' } }
+      submittedHere.set(promptId, endpoint)
       return { status: 200, body: { ok: true, promptId } }
     } catch (error) {
       return { status: 400, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
@@ -597,19 +470,21 @@ export function setup(api) {
     const id = url.pathname.slice(url.pathname.lastIndexOf('/') + 1)
     if (id === '') return { status: 400, body: { ok: false, error: 'prompt id is required' } }
     try {
-      const history = await request('GET', '/history/' + encodeURIComponent(id))
-      return { status: 200, body: { ok: true, ...mapHistory(id, history) } }
+      const endpoint = submittedHere.get(id) ?? await baseUrl()
+      const history = await request('GET', '/history/' + encodeURIComponent(id), undefined, endpoint)
+      const result = mapHistory(id, history)
+      if (['done', 'cancelled', 'error'].includes(result.status)) submittedHere.delete(id)
+      return { status: 200, body: { ok: true, ...result } }
     } catch (error) {
       return { status: 502, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
     }
   })
 
   api.route('GET', '/service/status', async () => {
-    await restoreServiceState()
     const answering = await reachable()
     // Something answering is "ready", whatever this Host thought it was doing.
     if (answering) {
-      await adoptRunning()
+      markReady()
     } else if (answering !== true && service.status === 'ready') {
       service = { ...service, status: service.pid === null ? 'idle' : 'failed', error: null }
     }
@@ -617,7 +492,7 @@ export function setup(api) {
       status: 200,
       body: {
         ok: true,
-        ours: service.pid !== null,
+        ours: service.child !== null,
         pid: service.pid,
         status: service.status,
         startedAt: service.startedAt,
@@ -629,7 +504,7 @@ export function setup(api) {
 
   api.route('POST', '/service/start', async () => {
     try {
-      return { status: 200, body: await startService() }
+      return { status: 200, body: await changeService(startService) }
     } catch (error) {
       return { status: 500, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
     }
@@ -637,16 +512,18 @@ export function setup(api) {
 
   api.route('POST', '/service/stop', async () => {
     try {
-      return { status: 200, body: await stopService() }
+      return { status: 200, body: await changeService(stopService) }
     } catch (error) {
       return { status: 500, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
     }
   })
 
-  api.route('POST', '/interrupt', async () => {
+  api.route('POST', '/interrupt', async ({ body }) => {
+    if (typeof body?.promptId !== 'string' || !body.promptId.trim()) {
+      return { status: 400, body: { ok: false, error: '缺少 promptId。' } }
+    }
     try {
-      await request('POST', '/interrupt', {})
-      return { status: 200, body: { ok: true } }
+      return await cancelPrompt(body.promptId)
     } catch (error) {
       return { status: 502, body: { ok: false, error: error instanceof Error ? error.message : String(error) } }
     }

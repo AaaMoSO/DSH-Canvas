@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH Canvas",
-    "description": "An infinite canvas in the sidebar for arranging nodes and wiring their ports into a graph."
+    "description": "Connect bidirectional endpoints across packs on one canvas. Create, manage and share extensions."
   }
 }

@@ -5,9 +5,33 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const NS = 'node-canvas'
-    const STORE_KEY = 'dsh.node-canvas.graph.v3'
+    function documentKey(home, name) { return JSON.stringify([home, name]) }
+
+    // Writes for a document are serialized. A revision belongs to the snapshot submitted,
+    // even if the user edits again or switches panels before the response arrives.
+    function createDocumentStore() {
+      const documents = new Map()
+      const queues = new Map()
+      function record(home, name) {
+        const key = documentKey(home, name)
+        if (!documents.has(key)) documents.set(key, { key, home, name, revision: null, saved: null, graph: null, history: null })
+        return documents.get(key)
+      }
+      function enqueue(doc, action) {
+        const ready = queues.get(doc.key) ?? Promise.resolve()
+        const result = ready.then(() => action(doc))
+        const done = result.catch(() => {}).finally(() => {
+          if (queues.get(doc.key) === done) queues.delete(doc.key)
+        })
+        queues.set(doc.key, done)
+        return result
+      }
+      return { record, enqueue, documents, queues, active: null, opening: 0, pending: null, running: new Set() }
+    }
+
+    const STORE_KEY = 'dsh.node-canvas.wire.graph.v1'
 // The saved copy of the workflow this canvas came from, so the dirty state survives a reload.
-const BASELINE_KEY = 'dsh.node-canvas.baseline.v3'
+const BASELINE_KEY = 'dsh.node-canvas.wire.baseline.v1'
 // Label the canvas run carries on the Host; only one temporary workflow exists at a time.
 // Every run now belongs to a library workflow, so there is no temporary run label any more.
 // How long a tile is held before it becomes a drag handle. Kept tiny: the movement itself is
@@ -40,6 +64,7 @@ function createRunController() {
   const listeners = new Set()
   let runs = []
   let remoteRun = null
+  let submitting = false
   let services = {}
   let backends = []
   let serviceTimer = 0
@@ -193,7 +218,7 @@ function createRunController() {
       if (Array.isArray(payload.runs) !== true) return
       // A running workflow also reports the node it is on, and only that may change between polls.
       const signature = payload.runs.map((run) => run.id + ':' + run.status + ':' + (run.finishedAt ?? 0)
-        + ':' + (run.current === null || run.current === undefined ? '' : run.current.node)).join('|')
+        + ':' + (run.revision ?? 0) + ':' + !!run.paused + ':' + !!run.cleaning + ':' + !!run.cancelling + ':' + (run.current === null || run.current === undefined ? '' : run.current.node)).join('|')
       const running = payload.runs.some((run) => run.status === 'running')
       if (signature !== runsSignature) {
         runsSignature = signature
@@ -218,7 +243,10 @@ function createRunController() {
     runsTimer = setInterval(() => {
       void refreshRuns()
     }, RUNS_POLL_MS)
-    restoreRemote()
+    if (remoteRun?.status === 'running') {
+      const owner = backends.find((item) => item.id === remoteRun.backend)
+      if (owner) void follow(owner, remoteRun.id)
+    } else restoreRemote()
     void trackServices()
   }
 
@@ -258,10 +286,7 @@ function createRunController() {
       return
     }
     const backend = backends.find((item) => item.id === stored.backendId)
-    if (backend === undefined) {
-      remember(null)
-      return
-    }
+    if (backend === undefined) return // Extensions can register after the panel starts.
     setRemoteRun({
       id: stored.id,
       backend: backend.id,
@@ -274,45 +299,48 @@ function createRunController() {
     void follow(backend, stored.id)
   }
 
-  /** Submit a prompt, or stop the run already in flight. Throws so the panel can report it. */
   async function startRemoteRun(backend, prompt, label) {
-    if (remoteRun !== null && remoteRun.status === 'running') {
-      await cancelRemoteRun()
-      return
+    if (submitting || remoteRun?.status === 'running' || readNote()?.status === 'running') {
+      throw new Error(tr('notice.busyRemote'))
     }
-    const started = await backend.start({ prompt, label })
-    if (started === null || typeof started?.id !== 'string' || started.id === '') {
-      throw new Error('backend returned no run id')
-    }
-    setRemoteRun({ id: started.id, backend: backend.id, status: 'running', startedAt: Date.now(), error: null, label, images: 0 })
-    void follow(backend, started.id)
+    submitting = true
+    try {
+      const job = await backend.start({ prompt, label })
+      if (!job || typeof job.id !== 'string' || !job.id) throw new Error('Missing remote task ID')
+      setRemoteRun({ id: job.id, backend: backend.id, status: 'running', startedAt: Date.now(), error: null, label, images: 0 })
+      void follow(backend, job.id)
+    } finally { submitting = false }
   }
 
   async function cancelRemoteRun() {
     const current = remoteRun
-    followToken += 1
-    setRemoteRun(null)
-    if (current === null) return
+    if (!current || current.status !== 'running' || current.cancelling) return
     const backend = backends.find((item) => item.id === current.backend)
-    try {
-      if (backend !== undefined && typeof backend.cancel === 'function') await backend.cancel()
-    } catch {
-      // The job may have finished between the poll and the click.
+    if (!backend?.cancel) throw new Error(tr('notice.homeUnavailable'))
+    await backend.cancel(current.id)
+    if (remoteRun?.id === current.id && remoteRun.status === 'running') {
+      setRemoteRun({ ...remoteRun, cancelling: true })
     }
   }
 
   async function follow(backend, id) {
     const token = ++followToken
     // Backends own their queueing; polling is enough and needs no streaming channel.
-    for (let attempt = 0; attempt < 1800; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, REMOTE_POLL_MS))
+    let failures = 0
+    while (token === followToken) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(15000, REMOTE_POLL_MS * 2 ** Math.min(5, failures))))
       if (token !== followToken) return
       const current = remoteRun
       if (current === null || current.id !== id || current.status !== 'running') return
       let state = null
       try {
         state = await backend.poll(id)
-      } catch {
+        if (token !== followToken) return
+        if (failures && remoteRun?.error) setRemoteRun({ ...remoteRun, error: null })
+        failures = 0
+      } catch (error) {
+        if (token !== followToken) return
+        if (++failures === 3) setRemoteRun({ ...remoteRun, error: error.message })
         continue
       }
       if (state === null || state.status === 'queued' || state.status === 'running') continue
@@ -435,7 +463,8 @@ function useStoredSetter(key) {
 
       /** The miniature itself: ports on both sides, widget bars underneath. */
       function previewRows(def) {
-        const inputs = Array.isArray(def.inputs) ? def.inputs : []
+        const fields = Array.isArray(def.inputs) ? def.inputs : []
+        const inputs = def.wire ? fields.filter(p => !p.widget) : fields
         const outputs = Array.isArray(def.outputs) ? def.outputs : []
         const rows = []
         const portCount = Math.min(Math.max(inputs.length, outputs.length), 8)
@@ -453,7 +482,7 @@ function useStoredSetter(key) {
             ]),
           ]))
         }
-        const widgets = inputs.filter((input) => input.widget === true).slice(0, 6)
+        const widgets = fields.filter((input) => input.widget === true).slice(0, 6)
         for (const widget of widgets) {
           rows.push(h('div', { key: 'widget:' + widget.name, style: S.previewWidgetRow }, [
             h('span', { key: 'bar', style: S.previewWidgetBar }),
@@ -470,26 +499,111 @@ function useStoredSetter(key) {
  * The hover card of a library node. It reads the preview itself, so moving the pointer across rows
  * redraws the card alone instead of the whole canvas.
  */
+// Work in page coordinates, including when the panel is partly off screen.
+function nodePreviewBounds(page, viewportWidth, viewportHeight) {
+  const left = Math.max(0, -page.left) + 8
+  const top = Math.max(0, -page.top) + 8
+  const right = Math.min(page.width, viewportWidth - page.left) - 8
+  const bottom = Math.min(page.height, viewportHeight - page.top) - 8
+  return { left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) }
+}
+
+function nodePreviewPlacement(bounds, row, width, height) {
+  const scale = Math.min(1, bounds.width / Math.max(1, width), bounds.height / Math.max(1, height))
+  const w = width * scale, h = height * scale
+  const right = bounds.left + bounds.width, bottom = bounds.top + bounds.height
+  const beside = row.right + 8
+  const alternate = row.left - w - 8
+  const fitsRight = beside + w <= right
+  const fitsLeft = alternate >= bounds.left
+  const x = fitsRight ? beside : fitsLeft ? alternate : right - w
+  let y = row.top
+  if (!fitsRight && !fitsLeft) {
+    const above = row.top - 8 - h
+    const below = row.bottom + 8
+    if (above >= bounds.top) y = above
+    else if (below + h <= bottom) y = below
+  }
+  return {
+    left: Math.max(bounds.left, x),
+    top: Math.max(bounds.top, Math.min(y, bottom - h)),
+    scale,
+  }
+}
+
 function NodePreviewCard(props) {
   const [preview] = useStoredValue('nodePreview', null)
+  const cardRef = React.useRef(null)
+  React.useLayoutEffect(() => {
+    const card = cardRef.current, anchor = props.anchor.current
+    if (!card || !anchor || !preview || props.hidden) return
+    const page = card.offsetParent || card.parentElement
+    const list = anchor.closest('.nc-menu-scroll')
+    function place() {
+      if (!anchor.isConnected || !anchor.getClientRects().length) {
+        card.style.visibility = 'hidden'
+        return
+      }
+      const rect = page.getBoundingClientRect(), row = anchor.getBoundingClientRect()
+      const bounds = nodePreviewBounds(rect, window.innerWidth, window.innerHeight)
+      const clip = list?.getBoundingClientRect() ?? rect
+      if (!bounds.width || !bounds.height || row.bottom <= clip.top || row.top >= clip.bottom) {
+        card.style.visibility = 'hidden'
+        return
+      }
+      card.style.width = Math.min(PREVIEW_W, bounds.width) + 'px'
+      // Reserve the header and port rows before limiting a long description.
+      const description = card.querySelector('[data-preview-description]')
+      if (description) {
+        const fixedHeight = card.offsetHeight - description.offsetHeight
+        const style = getComputedStyle(description)
+        const room = bounds.height - fixedHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+        const lines = Math.max(1, Math.floor(room / parseFloat(style.lineHeight)))
+        description.style.webkitLineClamp = String(lines)
+      }
+      const pos = nodePreviewPlacement(bounds, {
+        left: row.left - rect.left, right: row.right - rect.left, top: row.top - rect.top, bottom: row.bottom - rect.top,
+      }, card.offsetWidth, card.offsetHeight)
+      card.style.left = pos.left + 'px'
+      card.style.top = pos.top + 'px'
+      card.style.transform = 'scale(' + pos.scale + ')'
+      card.style.visibility = 'visible'
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    for (const el of [card, page, anchor, list]) if (el) observer.observe(el)
+    list?.addEventListener('animationend', place)
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      observer.disconnect()
+      list?.removeEventListener('animationend', place)
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [preview, props.hidden, props.anchor])
   if (preview === null || props?.hidden === true) return null
   return h('div', {
-    key: 'node-preview',
+    key: 'node-preview', ref: cardRef,
     style: {
       position: 'absolute',
-      left: preview.x + 'px',
-      top: preview.y + 'px',
+      visibility: 'hidden',
+      boxSizing: 'border-box',
+      transformOrigin: 'top left',
       width: PREVIEW_W + 'px',
       zIndex: 26,
       pointerEvents: 'none',
       background: 'var(--dsw-alias-bg-layer-1)',
       border: '1px solid var(--dsw-alias-border-l2)',
-      borderRadius: '8px',
-      boxShadow: '0 10px 26px rgba(0, 0, 0, 0.28)',
+      borderRadius: '12px',
+      boxShadow: 'var(--nc-shadow)',
       overflow: 'hidden',
     },
   }, [
     h('div', { key: 'head', style: S.previewHead }, preview.def.display_name || preview.def.type),
+    preview.def.description ? h('div', { key: 'description', 'data-preview-description': '', style: { fontSize: '11px', lineHeight: 1.4,
+      color: 'var(--dsw-alias-label-secondary)', padding: '6px 10px', overflowWrap: 'anywhere',
+      display: '-webkit-box', WebkitBoxOrient: 'vertical', overflow: 'hidden' } }, preview.def.description) : null,
     h('div', { key: 'body', style: S.previewBody }, previewRows(preview.def)),
   ])
 }
@@ -501,7 +615,7 @@ function NodePreviewCard(props) {
 function RunControl(props) {
   const [hover] = useStoredValue('runHover', null)
   if (hover === null || props?.hidden === true || props?.section !== 'workflows') return null
-  const running = props.runStateOf(hover.name) === 'running'
+  const running = props.runStateOf(hover.name, hover.home) === 'running'
   const remote = props.isRemote(hover.name)
   const stop = (event) => event.stopPropagation()
   return h('div', {
@@ -532,71 +646,18 @@ function RunControl(props) {
         props.onControl(hover, remote)
       },
     }, Glyph(running ? 'pause' : 'play', 12)),
-    hover.home === 'mixed' && hover.reading === 'local'
-      ? h('button', {
-          key: 'transfer-out',
-          type: 'button',
-          title: tr('workflow.transferOut'),
-          'aria-label': tr('workflow.transferOut'),
-          style: S.runButton,
-          onPointerDown: stop,
-          onClick: (event) => {
-            event.stopPropagation()
-            props.onTransferOut(hover.name)
-          },
-        }, Glyph('exportWorkflow', 12))
-      : hover.pending === true || hover.home === undefined || hover.home === 'mixed'
-        ? null
-        : h('button', {
-            key: 'transfer-in',
-            type: 'button',
-            title: tr('workflow.transferIn'),
-            'aria-label': tr('workflow.transferIn'),
-            style: S.runButton,
-            onPointerDown: stop,
-            onClick: (event) => {
-              event.stopPropagation()
-              props.onTransferIn(hover)
-            },
-          }, Glyph('file', 12)),
   ])
 }
 
-/**
- * The source list in the band: which library the canvas is showing, and what each one offers.
- * Presentation only — the numbers and the click both come from the canvas.
- */
-function SourceList(props) {
-  return props.sources.map((source) => {
-    const active = source.id === props.activeSource
-    const counts = props.countsOf(source)
-    return h('button', {
-      key: 'source:' + source.id,
-      type: 'button',
-      title: source.name,
-      style: active ? { ...S.typeRow, ...S.typeRowActive } : S.typeRow,
-      onClick: () => props.onSelect(source.id),
-    }, [
-      h('span', { key: 'icon', style: S.sourceIconSlot }, props.iconOf(source)),
-      // The name keeps its line; the counts give way first, so a narrow menu still reads cleanly.
-      h('span', {
-        key: 'name',
-        style: { ...S.typeName, whiteSpace: 'nowrap', marginRight: '6px' },
-      }, source.name),
-      h('span', {
-        key: 'count',
-        style: {
-          ...S.libraryHint,
-          padding: 0,
-          marginLeft: 'auto',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          minWidth: 0,
-        },
-      }, tr('source.counts', { nodes: counts.nodes, workflows: counts.workflows })),
-      h('span', { key: 'check', style: S.typeChevron }, active ? '✓' : ''),
-    ])
+/** Search applies only to presentation. Pack IDs and sources never gate a connection. */
+function filterPacks(packs, text) {
+  const q = text.trim().toLowerCase()
+  if (!q) return packs
+  const matches = value => typeof value === 'string' && value.toLowerCase().includes(q)
+  return packs.flatMap(pack => {
+    if ([pack.name, pack.id, ...(pack.sources || [])].some(matches)) return [pack]
+    const nodes = pack.nodes.filter(n => [n.display_name, n.type, n.description].some(matches))
+    return nodes.length ? [{ ...pack, nodes }] : []
   })
 }
 
@@ -619,7 +680,6 @@ function WorkflowList(props) {
     startPendingWorkflow,
     openPendingWorkflow,
     discardPendingWorkflow,
-    openBackendWorkflow,
     deleteWorkflow,
     renameWorkflow,
     setDialog,
@@ -628,14 +688,10 @@ function WorkflowList(props) {
     cancelRunHide,
     readingCapsule,
     workflowRunState,
-    isServiceReady,
     pageRef,
     openMenu,
     workflows,
     workflowsReady,
-    sourceLists,
-    backendLists,
-    activeRegistered,
     openWorkflow,
     readingOf,
   } = props
@@ -643,7 +699,7 @@ function WorkflowList(props) {
       // The workflow the plus started: it is in the list before it is on disk.
       if (pendingSource !== null && activeSource === pendingSource) {
         rows.push(h('button', {
-          key: 'workflow-pending',
+          key: 'workflow-pending', className: 'nc-library-row',
           type: 'button',
           title: tr('workflow.unnamed'),
           style: currentWorkflow === null
@@ -667,7 +723,7 @@ function WorkflowList(props) {
           onContextMenu: (event) => {
             event.preventDefault()
             event.stopPropagation()
-            openMenu(event, [{ label: tr('workflow.discard'), run: discardPendingWorkflow }])
+            openMenu(event, [{ glyph: 'trash', danger: true, label: tr('workflow.discard'), run: discardPendingWorkflow }], tr('workflow.unnamed'))
           },
         }, [
           h('span', {
@@ -686,10 +742,10 @@ function WorkflowList(props) {
         ]))
       }
       for (const item of (activeSource === 'local' ? workflows : [])) {
-        const active = item.name === currentWorkflow
+        const active = item.name === currentWorkflow && currentHome === 'local'
         const state = workflowRunState(item.name)
         rows.push(h('button', {
-          key: 'workflow:' + item.name,
+          key: 'workflow:' + item.name, className: 'nc-library-row',
           type: 'button',
           title: item.name,
           style: active
@@ -717,15 +773,15 @@ function WorkflowList(props) {
             event.stopPropagation()
             openMenu(event, [
               {
-                label: tr('menu.renameWorkflow'),
+                glyph: 'edit', label: tr('menu.renameWorkflow'),
                 run: () => setDialog({ mode: 'rename', origin: item.name, value: item.name, error: null }),
               },
               { separator: true },
               {
-                label: tr('menu.deleteWorkflow'),
+                glyph: 'trash', danger: true, label: tr('menu.deleteWorkflow'),
                 run: () => setDialog({ mode: 'delete', value: item.name, error: null }),
               },
-            ])
+            ], item.name)
           },
         }, [
           h('span', {
@@ -756,138 +812,11 @@ function WorkflowList(props) {
             : null,
         ]))
       }
-      // A registered source's own library: its documents, each saying what it is made of, so the
-      // run button never has to guess and the rows can be read without opening them.
-      if (activeRegistered !== null) {
-        for (const item of (sourceLists[activeSource] ?? [])) {
-          const active = item.name === currentWorkflow && currentHome === activeSource
-          rows.push(h('button', {
-            key: 'source-workflow:' + item.name,
-            type: 'button',
-            title: item.name,
-            style: active
-              ? { ...S.nodeRow, ...S.workflowRow, ...S.workflowRowActive }
-              : { ...S.nodeRow, ...S.workflowRow },
-            onClick: () => {
-              void openWorkflow(item.name, activeSource)
-            },
-            onPointerEnter: (event) => {
-              const page = pageRef.current
-              if (page === null) return
-              const rect = event.currentTarget.getBoundingClientRect()
-              const pageRect = page.getBoundingClientRect()
-              cancelRunHide()
-              setRunHover({
-                name: item.name,
-                home: activeSource,
-                reading: readingOf(item),
-                top: Math.round(rect.top - pageRect.top),
-                height: Math.round(rect.height),
-              })
-            },
-            onPointerLeave: scheduleRunHide,
-            onContextMenu: (event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              openMenu(event, [
-                {
-                  label: tr('menu.renameWorkflow'),
-                  run: () => setDialog({ mode: 'rename', source: activeSource, origin: item.name, value: item.name, error: null }),
-                },
-                { separator: true },
-                {
-                  label: tr('menu.deleteWorkflow'),
-                  run: () => setDialog({ mode: 'delete', source: activeSource, value: item.name, error: null }),
-                },
-              ])
-            },
-          }, [
-            h('span', { key: 'dot', style: S.workflowDot }),
-            h('span', { key: 'text', style: S.nodeName }, item.name),
-            readingCapsule(item),
-          ]))
-        }
-      }
-      // A backend's workflows are just its source's workflows: same rows, no heading, no colour.
-      const remoteNames = backendLists[activeSource] ?? []
-      for (const name of remoteNames) {
-        const active = name === currentWorkflow
-        const state = workflowRunState(name)
-        rows.push(h('button', {
-          key: 'backend-workflow:' + name,
-          type: 'button',
-          title: name,
-          style: active
-            ? { ...S.nodeRow, ...S.workflowRow, ...S.workflowRowActive }
-            : { ...S.nodeRow, ...S.workflowRow },
-          onClick: () => {
-            void openBackendWorkflow(name)
-          },
-          onPointerEnter: (event) => {
-            const page = pageRef.current
-            if (page === null) return
-            const rect = event.currentTarget.getBoundingClientRect()
-            const pageRect = page.getBoundingClientRect()
-            cancelRunHide()
-            setRunHover({
-              name,
-              top: Math.round(rect.top - pageRect.top),
-              height: Math.round(rect.height),
-            })
-          },
-          onPointerLeave: scheduleRunHide,
-          onContextMenu: (event) => {
-            event.preventDefault()
-            event.stopPropagation()
-            openMenu(event, [
-              {
-                label: tr('menu.renameWorkflow'),
-                run: () => setDialog({ mode: 'rename', source: activeSource, origin: name, value: name, error: null }),
-              },
-              { separator: true },
-              {
-                label: tr('menu.deleteWorkflow'),
-                run: () => setDialog({ mode: 'delete', source: activeSource, value: name, error: null }),
-              },
-            ])
-          },
-        }, [
-          h('span', {
-            key: 'dot',
-            style: state === 'running'
-              ? { ...S.workflowDot, background: 'var(--dsw-alias-state-success-primary)' }
-              : state === 'error'
-                ? { ...S.workflowDot, background: 'var(--dsw-alias-state-error-primary)' }
-                : S.workflowDot,
-          }),
-          h('span', { key: 'text', style: S.nodeName }, name),
-          // One capsule per workflow, describing that workflow's own run.
-          state === 'running' || state === 'error'
-            ? h('span', {
-                key: 'state',
-                style: state === 'running'
-                  ? {
-                      ...S.workflowState,
-                      background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 18%, var(--dsw-alias-bg-base))',
-                      color: 'var(--dsw-alias-state-success-primary)',
-                    }
-                  : {
-                      ...S.workflowState,
-                      background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, var(--dsw-alias-bg-base))',
-                      color: 'var(--dsw-alias-state-error-primary)',
-                    },
-              }, state === 'running' ? tr('workflow.running') : tr('workflow.failed'))
-            : null,
-        ]))
-      }
-      // Where the lines that are not list rows begin: a source composing its own panel needs them.
       const hintAt = rows.length
       if (activeSource === 'local' && workflowsReady !== true) {
         rows.push(h('div', { key: 'workflow-loading', style: S.libraryHint }, tr('library.loading')))
       } else if (rows.length === 0) {
-        const hint = activeSource === 'local'
-          ? tr('library.workflows.empty')
-          : (isServiceReady(activeSource) === true ? tr('library.workflows.sourceEmpty') : tr('library.sourceOffline'))
+        const hint = tr('library.workflows.empty')
         rows.push(h('div', { key: 'workflow-empty', style: S.libraryHint }, hint))
       }
       const slotAt = rows.length
@@ -1201,7 +1130,7 @@ function NoticeBanner(props) {
     }
   }, [notice, setNotice])
   if (props?.hidden === true || notice === null) return null
-  return h('div', { key: 'notice', style: S.notice }, notice)
+  return h('div', { key: 'notice', role: 'status', style: S.notice }, notice)
 }
 
 let runController = null
@@ -1212,9 +1141,7 @@ function getRunController() {
   return runController
 }
 // Node shapes a backend produced, cached so a reload does not need the backend running.
-const REMOTE_PACK_KEY = 'dsh.node-canvas.remotePacks.v2'
 // Which source (Local, ComfyUI, …) the libraries are showing.
-const SOURCE_KEY = 'dsh.node-canvas.source.v1'
 // A workflow that has no file yet is cached under a name no file can take.
 const UNNAMED_KEY = '\u0000untitled'
 // The menu column is resizable: its width, and how much of the height it keeps for itself.
@@ -1279,10 +1206,7 @@ const thumbCache = new Map()
       FLOAT: 'var(--dsw-alias-label-secondary)',
     }
 
-    // ComfyUI's own palette (LGraphCanvas.node_colors): a dark body tint plus an even darker
-    // title bar. red/yellow/green/cyan/blue/purple/black are taken verbatim; orange is added in
-    // the same family. A light preset is deliberately absent: ComfyUI paints node text #AAA, so a
-    // pale body would lose its contrast on the other side.
+    // Legacy adapter conversions only. Neither the editor nor the renderer uses this palette.
     const COLOR_PRESETS = [
       { id: 'black', labelKey: 'color.black', body: '#000000', header: '#222222', border: '#3a3a3a', text: '#d2d2d2', muted: '#9a9a9a' },
       { id: 'red', labelKey: 'color.red', body: '#553333', header: '#332222', border: '#6a4141', text: '#d8cccc', muted: '#a89494' },
@@ -1331,32 +1255,92 @@ const thumbCache = new Map()
       return null
     }
 
-    /** Surfaces a node paints with; an uncoloured node keeps the theme's own tokens. */
-    function nodeSkin(node) {
-      const preset = presetOf(node.color)
-      if (preset === null) {
-        return {
-          body: 'var(--dsw-alias-bg-layer-1)',
-          header: 'var(--dsw-alias-bg-layer-2)',
-          border: 'var(--dsw-alias-border-l1)',
-          text: 'var(--dsw-alias-label-primary)',
-          muted: 'var(--dsw-alias-label-secondary)',
-          input: 'var(--dsw-alias-bg-base)',
-        }
-      }
+    function nodeSkin(overrides) {
       return {
-        body: preset.body,
-        header: preset.header,
-        border: preset.border,
-        text: preset.text,
-        muted: preset.muted,
-        input: preset.body,
+        body: 'var(--dsw-alias-bg-layer-1)',
+        header: 'color-mix(in srgb,var(--nc-rise) 72%,var(--nc-panel))',
+        border: 'var(--dsw-alias-border-l1)',
+        text: 'var(--dsw-alias-label-primary)',
+        muted: 'var(--dsw-alias-label-secondary)',
+        input: 'var(--dsw-alias-bg-base)',
+        ...overrides,
+      }
+    }
+
+    // Use the installed catalog's owner, never an origin or menu supplied by a workflow.
+    function nodeContribution(entry, registrations) {
+      if (!entry?.pack.extension) return undefined
+      const { pack, def } = entry
+      return registrations.find(r => r.extension === pack.extension && r.type === def.localType
+        && (pack.id === r.extension ? r.pack === 'main' : pack.id === r.extension + '/' + r.pack))
+    }
+
+    function extensionSkin(owner, snapshot) {
+      if (!owner?.skin) return null
+      try {
+        const source = typeof owner.skin === 'function' ? owner.skin(snapshot()) : owner.skin
+        if (!source || typeof source !== 'object') return null
+        const colors = {}
+        for (const key of ['body','header','border','text','muted','input','soft']) {
+          const value = source[key]
+          if (typeof value === 'string' && CSS.supports('color', value)) colors[key] = value
+        }
+        return Object.keys(colors).length ? colors : null
+      } catch (error) {
+        console.warn('Canvas node skin', owner.extension, error)
+        return null
       }
     }
 
     /** Smallest outer height the node can take and still show every port row. */
     function minimumHeight(node) {
       return 2 * BORDER + HEADER_H + rowsHeight(node)
+    }
+
+    // View state only. Reordering graph.nodes would also change prompt slot IDs and execution order.
+    function nodeStack(doc) {
+      const mapped = doc.graph?.extra?.__dshComfy?.nodes
+      if (doc.stack && doc.stackSource === mapped) return doc.stack
+      doc.stackSource = mapped
+      let ids = []
+      if (doc.name !== null) {
+        try {
+          const saved = JSON.parse(localStorage.getItem('dsh.node-canvas.layers.v1.' + doc.key))
+          if (Array.isArray(saved)) {
+            const byOriginal = new Map(Object.entries(mapped ?? {}).map(([id, record]) => [record.item?.id, id]))
+            ids = saved.map(key => typeof key === 'string' ? key : byOriginal.get(key?.original)).filter(id => typeof id === 'string')
+          }
+        } catch { /* use creation order */ }
+      }
+      doc.stack = new Map(ids.map((id, i) => [id, i + 1]))
+      return doc.stack
+    }
+
+    function saveStack(doc) {
+      if (doc.name === null || !doc.stack) return
+      const meta = doc.graph?.extra?.__dshComfy?.nodes
+      const keys = [...doc.stack.keys()].map(id => {
+        const original = meta?.[id]?.item?.id
+        return original === undefined ? id : { original }
+      })
+      try { localStorage.setItem('dsh.node-canvas.layers.v1.' + doc.key, JSON.stringify(keys)) }
+      catch { /* the in-memory stack still survives panel changes */ }
+    }
+
+    function raiseInStack(doc, nodes, ids) {
+      if (!ids.size) return false
+      const stack = nodeStack(doc)
+      const live = new Set(nodes.map(node => node.id))
+      const order = [...stack.keys()].filter(id => live.has(id))
+      const raised = nodes.filter(node => ids.has(node.id)).map(node => node.id)
+      if (!raised.length) return false
+      // Stable partition: marquee selection preserves the relative depth of the selected nodes.
+      if (raised.length > 1) raised.sort((a, b) => (stack.get(a) ?? 0) - (stack.get(b) ?? 0))
+      const next = order.filter(id => !ids.has(id)).concat(raised)
+      if (next.length === stack.size && next.every((id, i) => stack.get(id) === i + 1)) return false
+      doc.stack = new Map(next.map((id, i) => [id, i + 1]))
+      saveStack(doc)
+      return true
     }
 
     function nodeHeight(node) {
@@ -1370,8 +1354,15 @@ const thumbCache = new Map()
     }
 
     function linkPath(from, to) {
+      if (from.owner && from.owner === to.owner && from.side !== to.side) {
+        const left = from.side === 'in' ? from : to
+        const right = left === from ? to : from
+        const top = left.top - 22
+        return 'M ' + left.x + ' ' + left.y + ' h -8 q -16 0 -16 -16 V ' + (top + 16)
+          + ' q 0 -16 16 -16 H ' + (right.x + 8) + ' q 16 0 16 16 V ' + (right.y - 16) + ' q 0 16 -16 16 h -8'
+      }
       const dx = clamp(Math.abs(to.x - from.x) * 0.5, 26, 180)
-      return `M ${from.x} ${from.y} C ${from.x + dx} ${from.y}, ${to.x - dx} ${to.y}, ${to.x} ${to.y}`
+      return `M ${from.x} ${from.y} C ${from.x + (from.side === 'in' ? -dx : dx)} ${from.y}, ${to.x + (to.side === 'out' ? dx : -dx)} ${to.y}, ${to.x} ${to.y}`
     }
 
     /**
@@ -1511,9 +1502,14 @@ const thumbCache = new Map()
 
     function defOfNode(node, libraries) {
       if (node === null || typeof node !== 'object') return undefined
-      const types = libraries.get(node.origin)
-      if (types === undefined) return undefined
-      return types.get(String(node.type === undefined || node.type === null ? '' : node.type).trim())
+      const type = String(node.type ?? '').trim()
+      const entry = libraries.get(node.origin)?.get(type)
+      if (entry) return entry
+      // Wire types are globally unique, including when a layout has stale origin metadata.
+      for (const types of libraries.values()) {
+        const candidate = types.get(type)
+        if (candidate?.def.wire) return candidate
+      }
     }
 
     /**
@@ -1590,8 +1586,11 @@ const thumbCache = new Map()
     }
 
     /** A port id derived from its name, so links survive pack updates and round trips. */
-    function portIdFor(kind, name) {
-      return (kind === 'in' ? 'i:' : 'o:') + name
+    function portIdFor(kind, name, previous = []) {
+      const base = (kind === 'in' ? 'i:' : 'o:') + name
+      let id = base
+      for (let i = 2; previous.some((port) => port.id === id); i++) id = base + '#' + i
+      return id
     }
 
     function specFromDef(spec, modelsRoot) {
@@ -1766,16 +1765,19 @@ const thumbCache = new Map()
       const definitionSpecs = []
       const inputs = []
       const outputs = []
+      // A node pack can change which column displays an endpoint without disconnecting it.
+      const existing = entry.def.wire ? new Map([...(node.inputs ?? []), ...(node.outputs ?? [])].map(p => [p.name, p.id])) : null
+      const idFor = (side, name, list) => existing?.get(name) ?? portIdFor(side, name, list)
       for (const spec of Array.isArray(entry.def.inputs) ? entry.def.inputs : []) {
         const type = typeof spec.type === 'string' && spec.type !== '' ? spec.type : WILDCARD_TYPE
-        inputs.push({ id: portIdFor('in', spec.name), name: spec.name, type })
+        if (!entry.def.wire || !spec.widget) inputs.push({ id: idFor('in', spec.name, inputs), name: spec.name, type })
         if (spec.widget === true) {
           definitionSpecs.push({ ...specFromDef(spec, modelsRoot), index: definitionSpecs.length })
         }
       }
       for (const spec of Array.isArray(entry.def.outputs) ? entry.def.outputs : []) {
         outputs.push({
-          id: portIdFor('out', spec.name),
+          id: idFor('out', spec.name, outputs),
           name: spec.name,
           type: typeof spec.type === 'string' && spec.type !== '' ? spec.type : WILDCARD_TYPE,
         })
@@ -1806,7 +1808,7 @@ const thumbCache = new Map()
         : entry.def.resource
       const hydrated = {
         ...node,
-        missing: false,
+        missing: false, wire: entry.def.wire === true,
         widgetStore: values.store,
         widgets: values.widgets,
         widgetSpecs: specs,
@@ -1833,33 +1835,11 @@ const thumbCache = new Map()
      * cannot survive, and the count says how many were removed.
      */
     function linksAfterRefresh(links, nodeId, inputs, outputs, previous) {
-      const inputTypes = new Map(inputs.map((port) => [port.id, port.type]))
-      const outputTypes = new Map(outputs.map((port) => [port.id, port.type]))
-      const beforeInputs = new Map((previous?.inputs ?? []).map((port) => [port.id, port.type]))
-      const beforeOutputs = new Map((previous?.outputs ?? []).map((port) => [port.id, port.type]))
-      let dropped = 0
-      const kept = links.filter((link) => {
-        const fromHere = link.from[0] === nodeId
-        const toHere = link.to[0] === nodeId
-        if (fromHere !== true && toHere !== true) return true
-        if (fromHere === true) {
-          const type = outputTypes.get(link.from[1])
-          // Gone, or the same id now speaks a different type: the old wire may no longer be valid.
-          if (type === undefined || (beforeOutputs.has(link.from[1]) && beforeOutputs.get(link.from[1]) !== type)) {
-            dropped += 1
-            return false
-          }
-        }
-        if (toHere === true) {
-          const type = inputTypes.get(link.to[1])
-          if (type === undefined || (beforeInputs.has(link.to[1]) && beforeInputs.get(link.to[1]) !== type)) {
-            dropped += 1
-            return false
-          }
-        }
-        return true
-      })
-      return { links: kept, dropped }
+      const before = new Map([...(previous?.inputs ?? []), ...(previous?.outputs ?? [])].map(p => [p.id, p.type]))
+      const after = new Map([...inputs, ...outputs].map(p => [p.id, p.type]))
+      const kept = links.filter(link => [link.from, link.to].every(([id, port]) =>
+        id !== nodeId || (after.has(port) && (!before.has(port) || after.get(port) === before.get(port)))))
+      return { links: kept, dropped: links.length - kept.length }
     }
 
     /**
@@ -1976,12 +1956,12 @@ const thumbCache = new Map()
         const inputIds = new Map()
         const outputIds = new Map()
         for (const port of inputs) {
-          const nextId = portIdFor('in', port.name)
+          const nextId = portIdFor('in', port.name, inputs.slice(0, inputs.indexOf(port)))
           inputIds.set(port.id, nextId)
           port.id = nextId
         }
         for (const port of outputs) {
-          const nextId = portIdFor('out', port.name)
+          const nextId = portIdFor('out', port.name, outputs.slice(0, outputs.indexOf(port)))
           outputIds.set(port.id, nextId)
           port.id = nextId
         }
@@ -2027,7 +2007,8 @@ const thumbCache = new Map()
           ...(typeof item.resource === 'string' && item.resource !== ''
             ? { resource: item.resource }
             : {}),
-          color: presetOf(item.color) === null ? null : item.color,
+          // Preserve old layout metadata for round trips without applying it to the card.
+          ...(typeof item.color === 'string' ? { color: item.color } : {}),
           inputs,
           outputs,
         })
@@ -2036,7 +2017,6 @@ const thumbCache = new Map()
       const byId = new Map(nodes.map((node) => [node.id, node]))
       const links = []
       const linkIds = new Set()
-      const takenInputs = new Set()
       for (const item of Array.isArray(raw.links) ? raw.links : []) {
         if (item === null || typeof item !== 'object') continue
         const from = item.from
@@ -2047,13 +2027,9 @@ const thumbCache = new Map()
         if (fromNode === undefined || toNode === undefined) continue
         const remapFrom = portRemap.get(fromNode.id)
         const remapTo = portRemap.get(toNode.id)
-        const fromPort = remapFrom?.outputs.get(from[1]) ?? from[1]
-        const toPort = remapTo?.inputs.get(to[1]) ?? to[1]
-        if (!fromNode.outputs.some((port) => port.id === fromPort)) continue
-        if (!toNode.inputs.some((port) => port.id === toPort)) continue
-        const inputKey = to[0] + '|' + toPort
-        if (takenInputs.has(inputKey)) continue
-        takenInputs.add(inputKey)
+        const fromPort = remapFrom.outputs.get(from[1]) ?? remapFrom.inputs.get(from[1])
+        const toPort = remapTo.inputs.get(to[1]) ?? remapTo.outputs.get(to[1])
+        if (!fromPort || !toPort) continue
         let id = typeof item.id === 'string' && item.id !== '' ? item.id : uid('l')
         if (linkIds.has(id)) id = uid('l')
         linkIds.add(id)
@@ -2124,14 +2100,6 @@ const thumbCache = new Map()
       }
     }
 
-    /** The source a pack belongs to: the Host's packs are Local, backends name themselves. */
-    function sourceOfPack(pack) {
-      if (pack === null || typeof pack !== 'object') return 'local'
-      if (typeof pack.source === 'string' && pack.source !== '') return pack.source
-      if (typeof pack.remote === 'string' && pack.remote !== '') return pack.remote
-      return 'local'
-    }
-
     /** What a save would write, with sorted keys: stable across hydration and reloads. */
     function graphSignature(graph) {
       return stableJson(serializeGraph(graph))
@@ -2142,18 +2110,38 @@ const thumbCache = new Map()
      * in an older shape cannot be told apart from a good one before then, and resurrecting it
      * would show a graph whose controls read as empty.
      */
-    function readDraft() {
+    function draftKey(doc) { return STORE_KEY + '.document.' + doc.key }
+
+    function checkpointDraft(doc, graph) {
+      if (!graph || !doc) return
+      const key = draftKey(doc)
       try {
-        const raw = localStorage.getItem(STORE_KEY)
+        if (doc.removed || (doc.name === null && !graph.nodes.length) || doc.saved?.json === graphSignature(graph)) {
+          localStorage.removeItem(key)
+          if (localStorage.getItem(STORE_KEY) === key) localStorage.removeItem(STORE_KEY)
+          return
+        }
+        localStorage.setItem(key, JSON.stringify({ ...serializeGraph(graph), v: 3,
+          workflow: doc.name, home: doc.home, revision: doc.revision, pending: doc.name ? null : doc.home }))
+        localStorage.setItem(STORE_KEY, key)
+      } catch (error) { throw new Error(tr('notice.draftFull')) }
+    }
+
+    function readDraft(doc) {
+      try {
+        const location = doc ? draftKey(doc) : localStorage.getItem(STORE_KEY)
+        const raw = location?.startsWith(STORE_KEY + '.document.') ? localStorage.getItem(location) : location
         if (raw === null) return null
         const parsed = JSON.parse(raw)
         const graph = normalizeGraph(parsed)
-        if (graph.nodes.length === 0) return null
+        if (!graph.nodes.length && !parsed.workflow) return null
         const saved = loadBaseline()
         // A draft that still equals its saved copy has nothing worth restoring.
-        if (saved !== null && saved.json === graphSignature(graph)) return null
+        if (parsed.v !== 3 && saved !== null && saved.name === parsed.workflow && saved.home === parsed.home
+          && saved.json === graphSignature(graph)) return null
         return {
           graph,
+          revision: parsed.revision,
           workflow: typeof parsed.workflow === 'string' ? parsed.workflow : null,
           pending: typeof parsed.pending === 'string' ? parsed.pending : null,
           home: typeof parsed.home === 'string' && parsed.home !== '' ? parsed.home : 'local',
@@ -2250,7 +2238,22 @@ const thumbCache = new Map()
       'extensions.open': 'Extensions',
       'extensions.add': 'Add an extension package',
       'extensions.title': 'Add an extension package',
-      'extensions.hint': 'Drop an extension folder here, or paste the path of a folder that contains pack.json or nodes/.',
+      'extensions.hint': 'Choose a shared file, drop a folder or link a local directory. Install trusted code only.',
+      'extensions.manage': 'Manage extensions',
+      'extensions.on': 'Enabled',
+      'extensions.off': 'Disabled',
+      'extensions.create': 'Create extension',
+      'extensions.reload': 'Reload',
+      'extensions.enable': 'Enable',
+      'extensions.disable': 'Disable',
+      'extensions.name': 'Extension name',
+      'extensions.export': 'Export package',
+      'extensions.failed': 'Load error',
+      'extensions.invalid': 'Choose a Canvas extension archive.',
+      'extensions.template': 'Creates an Echo node and a canvas command. Edit the files in the directory shown and reload.',
+      'extensions.trust': 'Extensions can run code in your browser and on this computer, access files and use the network. Trust and install this extension?',
+      'library.search': 'Search nodes, packs or sources',
+      'library.noMatches': 'No matching nodes',
       'notice.pinSkipped': 'Its program imports other files, so this node was not pinned; it still needs its pack to run.',
       'settings.open': 'Extension settings',
       'settings.general': 'General',
@@ -2296,10 +2299,54 @@ const thumbCache = new Map()
       'extensions.remove': 'Remove extension…',
       'extensions.removeTitle': 'Remove extension',
       'extensions.dragHint': 'drag to change priority',
-      'extensions.removeMessage': 'Remove “{name}”? Uploaded files are deleted; folders registered by path are left on disk.',
+      'extensions.removeMessage': 'Remove “{name}” from Canvas? Its nodes will be unavailable until restored. Source files, settings and workflows are retained.',
+      'extensions.restore': 'Restore',
+      'extensions.removedBuiltins': 'Removed built-in extensions',
+      'extensions.confirmRemove': 'Remove',
       'menu.renameWorkflow': 'Rename…',
       'menu.deleteWorkflow': 'Delete',
+      'run.detail': 'Run details',
+      'run.archived': 'Archived summary only.',
+      'run.once': 'Run once',
+      'run.check': 'Review workflow programs',
+      'run.custom': 'These programs differ from the installed nodes or their packs are missing. They can access local files and services. Review the code and its source before running.',
+      'run.waiting_user': 'Waiting for review',
+      'run.accept': 'Approve',
+      'run.reject': 'Reject',
+      'run.pause': 'Pause scheduling',
+      'run.resume': 'Resume scheduling',
+      'run.pending': 'Pending',
+      'run.waiting_resource': 'Waiting',
+      'wire.missingView': 'View unavailable. Showing classic controls.',
+      'wire.duplicate': 'Already linked. A single wire works both ways.',
+      'run.running': 'Running',
+      'run.retrying': 'Retrying',
+      'run.done': 'Done',
+      'run.error': 'Failed',
+      'run.skipped': 'Skipped',
+      'run.cancelled': 'Cancelled',
+      'run.stopping': 'Stopping',
+      'run.stop': 'Stop',
+      'run.start': 'Run',
+      'run.offline': 'Reconnecting',
+      'notice.paused': 'Autosave paused · Save as',
+      'notice.oldPins': 'Using updated code for {n} legacy nodes for this run only.',
       'notice.runFailed': 'Could not run: {message}',
+      'notice.invalidLink': 'Invalid or incompatible link {name}. Review the ports.',
+      'notice.duplicateInput': 'Duplicate inputs on {name}.',
+      'notice.mutedSource': '{name} depends on a muted node. Disconnect it or unmute it.',
+      'notice.bypassAmbiguous': 'Cannot unambiguously bypass {name}. Check its connected inputs.',
+      'notice.noActiveNodes': 'No executable nodes.',
+      'notice.draftFull': 'Draft storage is full or unavailable. Save or export your work.',
+      'notice.pendingExists': 'Save or discard the current unnamed workflow first.',
+      'notice.openFailed': 'Could not open: {message}',
+      'notice.deleted': 'Deleted {name}.',
+      'notice.draftRestored': 'Draft restored. Check it before saving or save a copy.',
+      'notice.draftMissing': 'Draft retained with missing nodes. Restore their packs or export a copy.',
+      'notice.conflict': 'This file changed or already exists. Save a copy to avoid overwriting.',
+      'notice.busyRemote': 'A remote task is already running. Wait or stop it from its own row.',
+      'notice.busyDocument': 'A workflow is running or releasing resources. Try again later.',
+      'notice.saveFirst': 'Open and save your latest changes before running this workflow.',
       'workflow.run': 'Run this workflow',
       'workflow.running': 'Running',
       'workflow.failed': 'Failed',
@@ -2326,14 +2373,6 @@ const thumbCache = new Map()
       'workflow.reading.foreign': 'Not localized',
       'workflow.reading.missing': 'Definitions missing',
       'workflow.reading.unknown': 'Unresolved',
-      'workflow.transferOut': 'Move into the Local library',
-      'workflow.transferIn': 'Copy into the sandbox',
-      'dialog.transferOutTitle': 'Move this workflow out?',
-      'dialog.transferOutMessage': 'This workflow becomes a Local workflow. The copy in the sandbox is deleted, and the Local library does not allow nodes from other sources.',
-      'dialog.transferInTitle': 'Copy this workflow into the sandbox?',
-      'dialog.transferInMessage': 'This is a copy: the workflow it came from stays where it is. The copy can be mixed.',
-      'dialog.transferOut': 'Move it',
-      'dialog.transferIn': 'Copy it',
       'notice.sourceOfflineNodes': '{name} is not running; nodes that came from it are drawn from the cache.',
       'notice.transferred': 'Saved as “{to}”.',
       'dialog.cannotRunTitle': 'Not runnable yet',
@@ -2346,10 +2385,9 @@ const thumbCache = new Map()
       'empty.title': 'An empty canvas',
       'empty.sub': 'Drop a ComfyUI workflow file here to begin. Nodes come from an imported workflow or a copied selection.',
       'library.loading': 'Loading packs…',
-      'library.empty': 'Add a pack under node-canvas/packs/ and reload.',
+      'library.empty': 'Add or enable a pack in Manage extensions.',
       'library.section.nodes': 'Node library',
       'library.section.workflows': 'Workflow library',
-      'library.section.source': 'Sources',
       'account.avatar': 'Account avatar',
       'menu.resizeWidth': 'Drag to resize the column; double click restores it',
       'menu.resizeHeight': 'Drag to change the height split; double click restores it',
@@ -2388,22 +2426,12 @@ const thumbCache = new Map()
       'props.name': 'Title',
       'props.type': 'Type',
       'props.typeHint': 'ComfyUI node type, e.g. KSampler',
-      'props.color': 'Color',
       'props.width': 'Width',
       'props.height': 'Height',
       'props.widgets': 'Widgets (JSON)',
       'props.widgetsHint': 'Positional, in ComfyUI order. A valid edit is written at once and exported as-is.',
       'props.widgetsError': 'Not a JSON array',
       'props.done': 'Done',
-      'props.noColor': 'Theme default',
-      'color.black': 'Black',
-      'color.red': 'Red',
-      'color.orange': 'Orange',
-      'color.yellow': 'Yellow',
-      'color.green': 'Green',
-      'color.cyan': 'Cyan',
-      'color.blue': 'Blue',
-      'color.purple': 'Purple',
       'notice.copy': 'Copied {n} node(s)',
       'notice.paste': 'Pasted {n} node(s)',
       'notice.imported': 'Imported {n} node(s)',
@@ -2465,7 +2493,22 @@ const thumbCache = new Map()
       'extensions.open': '拓展包',
       'extensions.add': '添加拓展包',
       'extensions.title': '添加拓展包',
-      'extensions.hint': '把拓展包文件夹拖到下面，或粘贴一个包含 pack.json / nodes/ 的文件夹路径。',
+      'extensions.hint': '请选择分享文件，拖入拓展目录或链接本机目录。仅安装可信代码。',
+      'extensions.manage': '拓展管理',
+      'extensions.on': '已启用',
+      'extensions.off': '已停用',
+      'extensions.create': '新建拓展',
+      'extensions.reload': '重新加载',
+      'extensions.enable': '启用',
+      'extensions.disable': '停用',
+      'extensions.name': '拓展名称',
+      'extensions.export': '导出分享包',
+      'extensions.failed': '加载异常',
+      'extensions.invalid': '请选择 Canvas 拓展分享文件。',
+      'extensions.template': '创建一个回声节点和画布右键命令。创建后可在详情所示目录修改源码，再点击「重新加载」。',
+      'extensions.trust': '拓展能在浏览器和本机上运行代码，可读写文件、访问网络。确认信任此拓展并安装？',
+      'library.search': '搜索节点、包或来源',
+      'library.noMatches': '无匹配节点',
       'notice.pinSkipped': '该节点的程序引用了其他文件，因此未固化；运行仍需对应的节点包。',
       'settings.open': '拓展设置',
       'settings.general': '通用',
@@ -2511,10 +2554,54 @@ const thumbCache = new Map()
       'extensions.remove': '移除拓展…',
       'extensions.removeTitle': '移除拓展包',
       'extensions.dragHint': '拖动调整优先级',
-      'extensions.removeMessage': '移除「{name}」？上传的会删除文件，按路径登记的不动磁盘。',
+      'extensions.removeMessage': '从 Canvas 移除「{name}」？相关节点将暂时不可用。源码、设置和工作流都会保留。',
+      'extensions.restore': '恢复',
+      'extensions.removedBuiltins': '已移除的内置拓展',
+      'extensions.confirmRemove': '移除',
       'menu.renameWorkflow': '重命名…',
       'menu.deleteWorkflow': '删除',
+      'run.detail': '运行详情',
+      'run.archived': '已归档，仅保留运行摘要。',
+      'run.once': '仅本次运行',
+      'run.check': '核对工作流中的程序',
+      'run.custom': '以下节点与已安装的程序不一致或原节点包缺失。它们可能操作本机文件和服务。请核对代码及来源后再运行。',
+      'run.waiting_user': '等待审核',
+      'run.accept': '通过',
+      'run.reject': '拒绝',
+      'run.pause': '暂停调度',
+      'run.resume': '继续调度',
+      'run.pending': '等待',
+      'run.waiting_resource': '等资源',
+      'wire.missingView': '无法加载视图，已显示经典控件。',
+      'wire.duplicate': '这两个端点已连接，一条线即可双向通信。',
+      'run.running': '运行中',
+      'run.retrying': '重试',
+      'run.done': '完成',
+      'run.error': '失败',
+      'run.skipped': '跳过',
+      'run.cancelled': '取消',
+      'run.stopping': '停止中',
+      'run.stop': '停止',
+      'run.start': '运行',
+      'run.offline': '连接中断，正在重试',
+      'notice.paused': '自动保存暂停 · 另存为',
+      'notice.oldPins': '本次运行临时更新了 {n} 个旧版节点，原工作流保持不变。',
       'notice.runFailed': '运行失败：{message}',
+      'notice.invalidLink': '连接 {name} 已失效或类型不兼容，请检查端口。',
+      'notice.duplicateInput': '节点 {name} 存在重名输入，无法确定参数。',
+      'notice.mutedSource': '节点 {name} 依赖已静音的节点，请断开连接或取消静音。',
+      'notice.bypassAmbiguous': '节点 {name} 没有唯一的旁路输入，请明确连接或取消旁路。',
+      'notice.noActiveNodes': '没有可执行节点。',
+      'notice.draftFull': '草稿存储空间不足或不可用，请手动保存或导出。',
+      'notice.pendingExists': '已有未命名工作流，请先保存或丢弃。',
+      'notice.openFailed': '打开失败：{message}',
+      'notice.deleted': '已删除「{name}」。',
+      'notice.draftRestored': '已恢复草稿。请核对后手动保存，或另存为副本。',
+      'notice.draftMissing': '草稿已保留，部分节点缺失。请先恢复节点包或导出副本。',
+      'notice.conflict': '文件已变更或同名文件已存在。请另存为副本，避免覆盖。',
+      'notice.busyRemote': '已有后端任务正在运行，请等待完成或在原任务上停止。',
+      'notice.busyDocument': '工作流正在运行或清理资源，请稍后重试。',
+      'notice.saveFirst': '请先打开并保存该工作流的最新修改。',
       'workflow.run': '运行此工作流',
       'workflow.running': '运行中',
       'workflow.failed': '出错',
@@ -2541,14 +2628,6 @@ const thumbCache = new Map()
       'workflow.reading.foreign': '未本地化',
       'workflow.reading.missing': '定义缺失',
       'workflow.reading.unknown': '未定',
-      'workflow.transferOut': '转出到本地源',
-      'workflow.transferIn': '转入混合源',
-      'dialog.transferOutTitle': '转出这份工作流？',
-      'dialog.transferOutMessage': '确认后它会成为本地源里的工作流，混合源里的这一份将被删除；本地源里不允许再随意加入其他源的节点。',
-      'dialog.transferInTitle': '把它复制进混合源？',
-      'dialog.transferInMessage': '这只是一个副本：原来那份不会动。副本里可以混合各个源的节点。',
-      'dialog.transferOut': '转出',
-      'dialog.transferIn': '复制进来',
       'notice.sourceOfflineNodes': '{name} 未启动，来自它的节点显示的是缓存定义。',
       'notice.transferred': '已保存为「{to}」。',
       'dialog.cannotRunTitle': '还不能运行',
@@ -2561,10 +2640,9 @@ const thumbCache = new Map()
       'empty.title': '画布是空的',
       'empty.sub': '把 ComfyUI 工作流文件拖进来开始。节点来自导入的工作流，或复制的选区。',
       'library.loading': '正在载入节点包…',
-      'library.empty': '把节点包放进 node-canvas/packs/ 后刷新。',
+      'library.empty': '请在「拓展管理」中添加或启用节点包。',
       'library.section.nodes': '节点库',
       'library.section.workflows': '工作流库',
-      'library.section.source': '源',
       'account.avatar': '账户头像',
       'menu.resizeWidth': '拖动调整菜单宽度，双击恢复',
       'menu.resizeHeight': '拖动调整高度占比，双击恢复',
@@ -2603,22 +2681,12 @@ const thumbCache = new Map()
       'props.name': '标题',
       'props.type': '类型',
       'props.typeHint': 'ComfyUI 节点类型，如 KSampler',
-      'props.color': '颜色',
       'props.width': '宽度',
       'props.height': '高度',
       'props.widgets': '参数（JSON）',
       'props.widgetsHint': '按 ComfyUI 的字段顺序排列；合法修改立即写入，导出即为当前值。',
       'props.widgetsError': '不是合法的 JSON 数组',
       'props.done': '完成',
-      'props.noColor': '跟随主题',
-      'color.black': '黑色',
-      'color.red': '红色',
-      'color.orange': '橙色',
-      'color.yellow': '黄色',
-      'color.green': '绿色',
-      'color.cyan': '青色',
-      'color.blue': '蓝色',
-      'color.purple': '紫色',
       'notice.copy': '已复制 {n} 个节点',
       'notice.paste': '已粘贴 {n} 个节点',
       'notice.imported': '已导入 {n} 个节点',
@@ -2721,6 +2789,15 @@ const thumbCache = new Map()
     }
 
     const GLYPHS = {
+      duplicate: ['M8 8h12v13H8z', 'M4 16H3V3h12v1'],
+      refresh: ['M20 10a8 8 0 1 0-2 8', 'M20 4v6h-6'],
+      trash: ['M4 6h16M6 6l1 15h10l1-15M9 6V3h6v3M10 10v7M14 10v7'],
+      paste: ['M9 5H5v16h14V5h-4', 'M9 3h6v5H9zM9 13h6M9 17h4'],
+      selectAll: ['M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5M8 8h8v8H8z'],
+      edit: ['M4 16 16 4l4 4L8 20H4zM13 7l4 4'],
+      bypass: ['M3 12h3c4 0 3-7 7-7h6m-3-3 3 3-3 3M6 12c4 0 3 7 7 7h6m-3-3 3 3-3 3'],
+      disconnect: ['M9 15 7 17a3 3 0 1 1-4-4l4-4M15 9l2-2a3 3 0 1 1 4 4l-4 4M5 3l16 18'],
+      stop: ['M5 5h14v14H5z'],
       folder: [
         'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
       ],
@@ -2847,6 +2924,22 @@ const thumbCache = new Map()
       ])
     }
 
+    // Canvas chrome owns these aliases. Add-ons use the public DSH theme directly.
+    const chrome = {
+      '--nc-bar-h': '52px',
+      '--nc-bg': 'var(--dsw-alias-bg-base)',
+      '--nc-panel': 'var(--dsw-alias-bg-layer-1)',
+      '--nc-rise': 'var(--dsw-alias-bg-layer-2)',
+      '--nc-line': 'var(--dsw-alias-border-l1)',
+      '--nc-key': 'var(--dsw-alias-brand-primary)',
+      '--nc-ink': 'var(--dsw-alias-label-primary)',
+      '--nc-muted': 'var(--dsw-alias-label-secondary)',
+      '--nc-danger': 'var(--dsw-alias-state-error-primary)',
+      '--nc-soft': 'color-mix(in srgb, var(--nc-key) 10%, var(--nc-bg))',
+      '--nc-shadow': '0 6px 26px color-mix(in srgb, var(--nc-ink) 14%, transparent)',
+      '--nc-dialog-shadow': '0 12px 60px color-mix(in srgb, var(--nc-ink) 12%, transparent)',
+    }
+    const dialogTitle = { fontSize: '18px', fontWeight: 600, letterSpacing: '-0.3px', color: 'var(--nc-ink)' }
     const S = {
       // The frame fills the host's slot and stays in flow; the page can leave flow inside it.
       hostFrame: {
@@ -2879,8 +2972,8 @@ const thumbCache = new Map()
         borderLeft: '1px solid var(--dsw-alias-border-l1)',
       },
       packHeader: {
-        padding: '8px 4px 4px',
-        fontSize: '11px',
+        padding: "10px 6px 5px",
+        fontSize: "12px",
         fontWeight: 600,
         letterSpacing: '0.02em',
         color: 'var(--dsw-alias-label-secondary)',
@@ -2891,20 +2984,21 @@ const thumbCache = new Map()
         alignItems: 'center',
         gap: '1px',
         width: '100%',
-        padding: '5px 6px',
+        padding: "7px 8px",
         font: 'inherit',
         textAlign: 'left',
         background: 'transparent',
         border: 'none',
-        borderRadius: '6px',
+        borderRadius: "7px",
         cursor: 'pointer',
         color: 'var(--dsw-alias-label-primary)',
+        fontSize: "13px",
       },
       typeName: {
-        fontSize: '12px',
+        fontSize: "13px",
       },
       typeRowActive: {
-        background: 'var(--dsw-alias-bg-layer-1)',
+        background: "var(--nc-soft)",
       },
       typeChevron: {
         marginLeft: 'auto',
@@ -2914,22 +3008,24 @@ const thumbCache = new Map()
         color: 'var(--dsw-alias-label-secondary)',
       },
       dialogButton: {
-        height: '26px',
-        padding: '0 12px',
+        height: "34px",
+        padding: "0 12px",
         font: 'inherit',
-        fontSize: '12px',
+        fontSize: "13px",
         color: 'var(--dsw-alias-label-primary)',
-        background: 'transparent',
-        border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '6px',
+        background: "var(--nc-panel)",
+        border: "1px solid var(--nc-line)",
+        borderRadius: "7px",
         cursor: 'pointer',
+        flexShrink: 0,
       },
       dialogButtonPrimary: {
         // brand-primary is near-white in the dark theme, so the label needs its matching
         // foreground token instead of a literal white.
-        background: 'var(--dsw-alias-button-primary-fill)',
+        background: "var(--nc-ink)",
         borderColor: 'transparent',
-        color: 'var(--dsw-alias-label-primary-foreground)',
+        color: "var(--nc-bg)",
+        fontWeight: 550,
       },
       nodeRow: {
         display: 'flex',
@@ -2951,7 +3047,7 @@ const thumbCache = new Map()
         display: 'flex',
         alignItems: 'center',
         gap: '6px',
-        fontSize: '12px',
+        fontSize: "13px",
       },
       nodeDot: {
         width: '5px',
@@ -2964,8 +3060,8 @@ const thumbCache = new Map()
       // The workflow the canvas currently shows, tinted like the menu's own active row.
       workflowRowActive: {
         color: 'var(--dsw-alias-brand-primary)',
-        background: 'var(--dsw-alias-bg-layer-1)',
-        borderRadius: '6px',
+        background: "var(--nc-soft)",
+        borderRadius: "7px",
       },
       workflowRow: {
         display: 'flex',
@@ -3067,8 +3163,8 @@ const thumbCache = new Map()
         boxSizing: 'border-box',
         background: 'var(--dsw-alias-bg-layer-1)',
         border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '10px',
-        boxShadow: '0 18px 40px rgba(0, 0, 0, 0.32)',
+        borderRadius: "16px",
+        boxShadow: "var(--nc-dialog-shadow)",
         zIndex: 30,
         overflow: 'hidden',
       },
@@ -3078,7 +3174,7 @@ const thumbCache = new Map()
         minHeight: 0,
       },
       settingsIndex: {
-        width: '176px',
+        width: "min(184px, 32%)",
         flex: 'none',
         display: 'flex',
         flexDirection: 'column',
@@ -3086,26 +3182,26 @@ const thumbCache = new Map()
         padding: '8px',
         boxSizing: 'border-box',
         overflowY: 'auto',
-        borderRight: '1px solid var(--dsw-alias-border-l2)',
+        borderRight: "1px solid var(--nc-line)",
       },
       settingsIndexItem: {
         display: 'flex',
         alignItems: 'center',
         gap: '8px',
         width: '100%',
-        padding: '6px 8px',
+        padding: "7px 8px",
         boxSizing: 'border-box',
         border: 'none',
-        borderRadius: '6px',
+        borderRadius: "7px",
         background: 'transparent',
         color: 'var(--dsw-alias-label-secondary)',
         cursor: 'pointer',
         textAlign: 'left',
-        fontSize: '12px',
+        fontSize: "13px",
       },
       settingsIndexItemActive: {
-        background: 'var(--dsw-alias-bg-layer-2)',
-        color: 'var(--dsw-alias-label-primary)',
+        background: "var(--nc-soft)",
+        color: "var(--nc-key)",
       },
       settingsIndexIcon: {
         display: 'flex',
@@ -3138,28 +3234,28 @@ const thumbCache = new Map()
         flexDirection: 'column',
       },
       settingsSectionTitle: {
-        padding: '12px 12px 0',
-        fontSize: '12px',
-        fontWeight: '500',
+        padding: "14px 16px 0",
+        fontSize: "14px",
+        fontWeight: 600,
         color: 'var(--dsw-alias-label-primary)',
       },
       settingsHeader: {
         display: 'flex',
         alignItems: 'center',
         gap: '8px',
-        padding: '10px 12px',
-        borderBottom: '1px solid var(--dsw-alias-border-l2)',
+        padding: "12px 16px",
+        borderBottom: "1px solid var(--nc-line)",
       },
       settingsClose: {
         marginLeft: 'auto',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        width: '22px',
-        height: '22px',
+        width: "28px",
+        height: "28px",
         padding: 0,
         border: 'none',
-        borderRadius: '5px',
+        borderRadius: "7px",
         background: 'transparent',
         color: 'var(--dsw-alias-label-secondary)',
         cursor: 'pointer',
@@ -3167,9 +3263,10 @@ const thumbCache = new Map()
       settingsBody: {
         display: 'flex',
         flexDirection: 'column',
-        gap: '10px',
-        padding: '12px',
+        gap: "14px",
+        padding: "14px 16px",
         overflowY: 'auto',
+        minHeight: 0,
       },
       settingsField: {
         display: 'flex',
@@ -3177,7 +3274,7 @@ const thumbCache = new Map()
         gap: '4px',
       },
       settingsFieldLabel: {
-        fontSize: '11px',
+        fontSize: "12px",
         color: 'var(--dsw-alias-label-secondary)',
       },
       pickerWindow: {
@@ -3194,8 +3291,8 @@ const thumbCache = new Map()
         boxSizing: 'border-box',
         background: 'var(--dsw-alias-bg-layer-1)',
         border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '10px',
-        boxShadow: '0 18px 40px rgba(0, 0, 0, 0.32)',
+        borderRadius: "16px",
+        boxShadow: "var(--nc-dialog-shadow)",
         zIndex: 32,
         overflow: 'hidden',
       },
@@ -3217,13 +3314,13 @@ const thumbCache = new Map()
         alignItems: 'center',
         gap: '7px',
         width: '100%',
-        padding: '5px 7px',
+        padding: "7px 8px",
         boxSizing: 'border-box',
         border: 'none',
-        borderRadius: '6px',
+        borderRadius: "7px",
         background: 'transparent',
         color: 'var(--dsw-alias-label-primary)',
-        fontSize: '12px',
+        fontSize: "13px",
         textAlign: 'left',
         cursor: 'pointer',
       },
@@ -3248,42 +3345,44 @@ const thumbCache = new Map()
       settingsBrowse: {
         flex: 'none',
         padding: '5px 10px',
-        borderRadius: '6px',
+        borderRadius: "7px",
         border: '1px solid var(--dsw-alias-border-l2)',
         background: 'var(--dsw-alias-bg-layer-2)',
         color: 'var(--dsw-alias-label-secondary)',
-        fontSize: '11px',
+        fontSize: "12px",
         cursor: 'pointer',
+        height: "32px",
       },
       settingsFieldError: {
-        fontSize: '10px',
-        lineHeight: '14px',
+        fontSize: "12px",
+        lineHeight: "1.5",
         color: 'var(--dsw-alias-state-error-primary)',
       },
       settingsInput: {
         flex: '1 1 auto',
         minWidth: 0,
         width: '100%',
-        padding: '5px 8px',
+        padding: "7px 10px",
         boxSizing: 'border-box',
-        borderRadius: '6px',
-        border: '1px solid var(--dsw-alias-border-l2)',
-        background: 'var(--dsw-alias-bg-base)',
+        borderRadius: "7px",
+        border: "1px solid var(--nc-line)",
+        background: "var(--nc-bg)",
         color: 'var(--dsw-alias-label-primary)',
-        fontSize: '12px',
+        fontSize: "13px",
         outline: 'none',
       },
       settingsHint: {
-        fontSize: '10px',
-        lineHeight: '14px',
-        color: 'var(--dsw-alias-label-tertiary)',
+        fontSize: "12px",
+        lineHeight: "1.5",
+        color: "var(--nc-muted)",
       },
       settingsFooter: {
         display: 'flex',
         alignItems: 'center',
         gap: '8px',
-        padding: '10px 12px',
-        borderTop: '1px solid var(--dsw-alias-border-l2)',
+        padding: "12px 16px",
+        borderTop: "1px solid var(--nc-line)",
+        flexWrap: "wrap",
       },
       extensionDrop: {
         display: 'flex',
@@ -3293,10 +3392,10 @@ const thumbCache = new Map()
         padding: '8px',
         boxSizing: 'border-box',
         textAlign: 'center',
-        border: '1px dashed var(--dsw-alias-border-l3)',
+        border: "1px dashed var(--dsw-alias-border-l2)",
         borderRadius: '8px',
-        color: 'var(--dsw-alias-label-tertiary)',
-        fontSize: '11px',
+        color: "var(--nc-muted)",
+        fontSize: "12px",
         lineHeight: '16px',
       },
       // Small round control floating beside the workflow row: run, or stop while running.
@@ -3315,8 +3414,8 @@ const thumbCache = new Map()
         cursor: 'pointer',
       },
       previewHead: {
-        padding: '6px 8px',
-        fontSize: '11px',
+        padding: "7px 10px",
+        fontSize: "13px",
         fontWeight: 600,
         color: 'var(--dsw-alias-label-primary)',
         borderBottom: '1px solid var(--dsw-alias-border-l1)',
@@ -3381,36 +3480,43 @@ const thumbCache = new Map()
       toolbar: {
         display: 'flex',
         alignItems: 'center',
-        gap: '4px',
+        gap: "6px",
         flex: 'none',
-        padding: '7px 10px',
+        padding: "6px 14px",
         overflowX: 'auto',
         borderBottom: '1px solid var(--dsw-alias-border-l1)',
+        height: "var(--nc-bar-h)",
+        boxSizing: "border-box",
+        background: "var(--nc-bg)",
+        color: "var(--nc-ink)",
+        overflowY: "hidden",
+        fontSize: "13px",
       },
       brand: {
         display: 'inline-flex',
         alignItems: 'center',
-        gap: '6px',
+        gap: "8px",
         flex: 'none',
         cursor: 'pointer',
         font: 'inherit',
-        padding: '3px 7px 3px 5px',
+        padding: "0 6px",
         color: 'var(--dsw-alias-label-primary)',
         background: 'transparent',
         border: '1px solid transparent',
         borderRadius: '7px',
+        height: "32px",
       },
       brandOn: {
         background: 'var(--dsw-alias-bg-layer-2)',
         border: '1px solid var(--dsw-alias-border-l1)',
       },
-      brandText: { fontSize: '12.5px', fontWeight: 600, whiteSpace: 'nowrap' },
+      brandText: { fontSize: '15px', fontWeight: 600, letterSpacing: '-0.25px', whiteSpace: 'nowrap' },
       iconSlot: { display: 'flex', flex: 'none', alignItems: 'center' },
       sep: {
         width: '1px',
-        height: '18px',
+        height: "20px",
         flex: 'none',
-        margin: '0 2px',
+        margin: "0 3px",
         background: 'var(--dsw-alias-border-l1)',
       },
       primary: {
@@ -3419,12 +3525,14 @@ const thumbCache = new Map()
         alignItems: 'center',
         flex: 'none',
         font: 'inherit',
-        fontSize: '12px',
-        padding: '4px 9px',
-        color: 'var(--dsw-alias-bg-base)',
-        background: 'var(--dsw-alias-brand-primary)',
-        border: '1px solid var(--dsw-alias-brand-primary)',
+        fontSize: "13px",
+        padding: "6px 12px",
+        color: "var(--nc-bg)",
+        background: "var(--nc-ink)",
+        border: "1px solid var(--nc-ink)",
         borderRadius: '7px',
+        fontWeight: 550,
+        minHeight: "34px",
       },
       // One SVG box: the clip, the photo and the ring are all drawn, so no CSS radius is involved.
       sourceCurrent: {
@@ -3471,25 +3579,26 @@ const thumbCache = new Map()
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
-        width: '26px',
-        height: '26px',
+        width: "32px",
+        height: "32px",
         padding: 0,
         flex: 'none',
         color: 'var(--dsw-alias-label-secondary)',
         background: 'transparent',
         border: '1px solid transparent',
-        borderRadius: '6px',
+        borderRadius: "7px",
+        boxSizing: "border-box",
       },
       iconBtnOn: {
-        color: 'var(--dsw-alias-label-primary)',
-        background: 'var(--dsw-alias-bg-layer-2)',
-        border: '1px solid var(--dsw-alias-border-l1)',
+        color: "var(--nc-key)",
+        background: "var(--nc-soft)",
+        border: "1px solid transparent",
       },
       iconBtnOff: { opacity: 0.4, cursor: 'default' },
       shell: {
         position: 'relative',
         flex: '1 1 auto',
-        minHeight: '420px',
+        minHeight: "0",
         overflow: 'hidden',
         touchAction: 'none',
         userSelect: 'none',
@@ -3522,13 +3631,13 @@ const thumbCache = new Map()
         pointerEvents: 'auto',
         background: 'var(--dsw-alias-bg-layer-1)',
         border: '1px solid var(--dsw-alias-border-l1)',
-        borderRadius: '8px',
-        boxShadow: '0 2px 10px rgba(0, 0, 0, 0.10)',
+        borderRadius: "10px",
+        boxShadow: "0 2px 9px color-mix(in srgb,var(--nc-ink) 7%,transparent)",
         cursor: 'grab',
       },
       nodeSelected: {
         border: '1px solid var(--dsw-alias-brand-primary)',
-        boxShadow: '0 0 0 1px var(--dsw-alias-brand-primary), 0 2px 10px rgba(0, 0, 0, 0.14)',
+        boxShadow: "0 0 0 1px var(--nc-key),0 3px 12px color-mix(in srgb,var(--nc-key) 12%,transparent)",
       },
       header: {
         height: HEADER_H,
@@ -3538,7 +3647,7 @@ const thumbCache = new Map()
         boxSizing: 'border-box',
         padding: '0 10px',
         background: 'var(--dsw-alias-bg-layer-2)',
-        borderRadius: '8px 8px 0 0',
+        borderRadius: "9px 9px 0 0",
         borderBottom: '1px solid var(--dsw-alias-border-l1)',
         cursor: 'grab',
       },
@@ -3546,7 +3655,7 @@ const thumbCache = new Map()
         flex: 1,
         minWidth: 0,
         fontSize: '14px',
-        fontWeight: 400,
+        fontWeight: 550,
         color: 'var(--dsw-alias-label-primary)',
         overflow: 'hidden',
         textOverflow: 'ellipsis',
@@ -3696,15 +3805,18 @@ const thumbCache = new Map()
         left: '50%',
         bottom: '16px',
         transform: 'translateX(-50%)',
-        padding: '5px 12px',
-        fontSize: '11.5px',
-        whiteSpace: 'nowrap',
+        padding: "10px 16px",
+        fontSize: "13px",
+        whiteSpace: "pre-wrap",
         pointerEvents: 'none',
         color: 'var(--dsw-alias-label-primary)',
-        background: 'var(--dsw-alias-bg-overlay)',
+        background: "var(--nc-panel)",
         border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '999px',
-        boxShadow: '0 4px 14px rgba(0, 0, 0, 0.18)',
+        borderRadius: "10px",
+        boxShadow: "var(--nc-shadow)",
+        maxWidth: "min(92%, 640px)",
+        overflowWrap: "anywhere",
+        zIndex: 20,
       },
       minimap: {
         position: 'absolute',
@@ -3717,7 +3829,6 @@ const thumbCache = new Map()
         background: 'var(--dsw-alias-bg-layer-1)',
         border: '1px solid var(--dsw-alias-border-l1)',
         borderRadius: '9px',
-        boxShadow: '0 3px 12px rgba(0, 0, 0, 0.14)',
       },
       emptyWrap: {
         position: 'absolute',
@@ -3731,13 +3842,14 @@ const thumbCache = new Map()
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
-        gap: '8px',
-        padding: '22px 26px',
-        maxWidth: '330px',
+        gap: "12px",
+        padding: "26px 30px",
+        maxWidth: "min(360px, 90%)",
         textAlign: 'center',
         background: 'var(--dsw-alias-bg-layer-1)',
         border: '1px solid var(--dsw-alias-border-l1)',
-        borderRadius: '12px',
+        borderRadius: "16px",
+        boxSizing: "border-box",
       },
       emptyIcon: { color: 'var(--dsw-alias-brand-primary)', opacity: 0.9 },
       emptyTitle: { fontSize: '14px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
@@ -3745,25 +3857,38 @@ const thumbCache = new Map()
       menu: {
         position: 'absolute',
         zIndex: 29,
-        padding: '4px',
+        padding: "5px",
         boxSizing: 'border-box',
-        background: 'var(--dsw-alias-bg-overlay)',
+        background: "var(--nc-panel)",
         border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '9px',
-        boxShadow: '0 8px 26px rgba(0, 0, 0, 0.22)',
+        borderRadius: "12px",
+        boxShadow: "var(--nc-shadow)",
+        width: "min(222px,calc(100% - 12px))",
+        maxHeight: "calc(100% - 12px)",
+        overflowY: "auto",
+        overscrollBehavior: "contain",
+        color: "var(--nc-ink)",
+        fontSize: "13px",
       },
       menuItem: {
-        display: 'block',
+        display: "flex",
         width: '100%',
         textAlign: 'left',
         cursor: 'pointer',
         font: 'inherit',
-        fontSize: '12px',
-        padding: '5px 9px',
+        fontSize: "13px",
+        padding: "6px 10px",
         color: 'var(--dsw-alias-label-primary)',
         background: 'transparent',
         border: 'none',
-        borderRadius: '6px',
+        borderRadius: "7px",
+        alignItems: "center",
+        gap: "10px",
+        lineHeight: "1.5",
+        minHeight: "32px",
+        overflowWrap: "anywhere",
+        whiteSpace: "normal",
+        boxSizing: "border-box",
       },
       menuItemOff: { opacity: 0.45, cursor: 'default' },
       menuSep: { height: '1px', margin: '4px 6px', background: 'var(--dsw-alias-border-l1)' },
@@ -3773,24 +3898,26 @@ const thumbCache = new Map()
         zIndex: 30,
         display: 'grid',
         placeItems: 'center',
-        background: 'var(--dsw-alias-bg-mask-1)',
+        background: "color-mix(in srgb,var(--nc-bg) 64%,transparent)",
+        backdropFilter: "blur(4px)",
       },
       propsCard: {
-        width: '300px',
+        width: "min(380px, calc(100% - 28px))",
         boxSizing: 'border-box',
         maxHeight: 'calc(100% - 36px)',
         overflowY: 'auto',
-        padding: '13px 16px 14px',
-        background: 'var(--dsw-alias-bg-overlay)',
+        padding: "20px",
+        background: "var(--nc-panel)",
         border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '12px',
-        boxShadow: '0 16px 44px rgba(0, 0, 0, 0.32)',
+        borderRadius: "16px",
+        boxShadow: "var(--nc-dialog-shadow)",
+        overscrollBehavior: "contain",
       },
       propsHead: { display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '12px' },
-      propsTitle: { flex: 1, fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+      propsTitle: { ...dialogTitle, flex: 1 },
       fieldLabel: {
         display: 'block',
-        fontSize: '11px',
+        fontSize: "12px",
         marginBottom: '5px',
         color: 'var(--dsw-alias-label-secondary)',
       },
@@ -3798,20 +3925,14 @@ const thumbCache = new Map()
         width: '100%',
         boxSizing: 'border-box',
         font: 'inherit',
-        fontSize: '12.5px',
-        padding: '5px 8px',
+        fontSize: "13px",
+        padding: "7px 10px",
         marginBottom: '13px',
         color: 'var(--dsw-alias-label-primary)',
-        background: 'var(--dsw-alias-bg-base)',
-        border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '7px',
+        background: "var(--nc-bg)",
+        border: "1px solid var(--nc-line)",
+        borderRadius: "7px",
         outline: 'none',
-      },
-      swatchGrid: {
-        display: 'grid',
-        gridTemplateColumns: 'repeat(5, 1fr)',
-        gap: '7px',
-        marginBottom: '15px',
       },
       sizeGrid: {
         display: 'grid',
@@ -3836,14 +3957,14 @@ const thumbCache = new Map()
         boxSizing: 'border-box',
         resize: 'vertical',
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-        fontSize: '11.5px',
+        fontSize: "13px",
         lineHeight: 1.5,
-        padding: '5px 8px',
+        padding: "7px 10px",
         marginBottom: '6px',
         color: 'var(--dsw-alias-label-primary)',
-        background: 'var(--dsw-alias-bg-base)',
-        border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: '7px',
+        background: "var(--nc-bg)",
+        border: "1px solid var(--nc-line)",
+        borderRadius: "7px",
         outline: 'none',
       },
       fieldHint: {
@@ -3858,20 +3979,130 @@ const thumbCache = new Map()
         color: 'var(--dsw-alias-state-error-primary)',
       },
       propsFoot: { display: 'flex', justifyContent: 'flex-end' },
-      swatch: {
-        display: 'grid',
-        placeItems: 'center',
-        width: '100%',
-        aspectRatio: '1 / 1',
-        padding: 0,
-        cursor: 'pointer',
-        borderRadius: '7px',
-        border: '1px solid var(--dsw-alias-border-l1)',
-      },
-      swatchOn: {
-        boxShadow: '0 0 0 2px var(--dsw-alias-bg-overlay), 0 0 0 3.5px var(--dsw-alias-brand-primary)',
-      },
-      propsFoot: { display: 'flex', justifyContent: 'flex-end' },
+    }
+
+    function contextPosition(x, y, width, height, availableWidth, availableHeight) {
+      function axis(point, size, room) {
+        const start = point + size + 6 <= room ? point : point - size
+        return Math.max(6, Math.min(start, room - size - 6))
+      }
+      return { left: axis(x, width, availableWidth), top: axis(y, height, availableHeight) }
+    }
+
+    // Build a separate tree. A contribution never receives the array of native actions.
+    function menuBranch(raw, execute, depth = 0) {
+      const rows = []
+      if (!Array.isArray(raw) || depth >= 6) return rows
+      for (const item of raw) {
+        if (rows.length >= 64) break
+        if (!item || item.hidden === true) continue
+        if (item.separator) {
+          if (rows.length && !rows.at(-1).separator) rows.push({ separator:true })
+          continue
+        }
+        if (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 160) continue
+        const children = item.items ? menuBranch(item.items, execute, depth + 1) : null
+        if (children ? !children.length : typeof item.run !== 'function') continue
+        rows.push({
+          label:item.label, glyph:Object.hasOwn(GLYPHS, item.glyph) ? item.glyph : 'puzzle',
+          disabled:item.disabled === true, danger:item.danger === true,
+          checked:typeof item.checked === 'boolean' ? item.checked : undefined,
+          ...(children ? { items:children } : { run:() => execute(item) }),
+        })
+      }
+      if (rows.at(-1)?.separator) rows.pop()
+      return rows
+    }
+
+    function CanvasMenu({ menu, dismiss, focusShell }) {
+      const ref = React.useRef(null)
+      const [trail, setTrail] = React.useState([])
+      const page = trail.at(-1) ?? menu
+      const back = () => setTrail(path => path.slice(0, -1))
+      const choices = trail.length ? [{ label:prefersChinese() ? '返回' : 'Back', back:true }, ...page.items] : page.items
+      function activate(item) {
+        if (item.disabled) return
+        if (item.back) return back()
+        if (item.items) return setTrail(path => [...path, item])
+        dismiss()
+        focusShell()
+        item.run()
+      }
+      React.useLayoutEffect(() => {
+        ref.current.scrollTop = 0
+        ref.current.focus({preventScroll:true})
+      }, [page])
+      React.useLayoutEffect(() => {
+        const el = ref.current
+        const shell = el.parentElement
+        const place = () => {
+          const pos = contextPosition(menu.x, menu.y, el.offsetWidth, el.offsetHeight, shell.clientWidth, shell.clientHeight)
+          el.style.left = pos.left + 'px'
+          el.style.top = pos.top + 'px'
+        }
+        place()
+        const observer = new ResizeObserver(place)
+        observer.observe(shell)
+        observer.observe(el)
+        const outside = event => { if (!el.contains(event.target)) dismiss() }
+        const close = () => dismiss()
+        document.addEventListener('pointerdown', outside, true)
+        window.addEventListener('blur', close)
+        el.focus({ preventScroll: true })
+        return () => {
+          observer.disconnect()
+          document.removeEventListener('pointerdown', outside, true)
+          window.removeEventListener('blur', close)
+        }
+      }, [menu])
+      function keys(event) {
+        event.stopPropagation()
+        const { key, target } = event
+        if (trail.length && (key === 'ArrowLeft' || key === 'Escape')) {
+          event.preventDefault()
+          back()
+          return
+        }
+        if (key === 'ArrowRight' && target.getAttribute('aria-haspopup') === 'menu') {
+          event.preventDefault()
+          target.click()
+          return
+        }
+        if (key === 'Escape' || key === 'Tab') {
+          if (key === 'Escape') event.preventDefault()
+          dismiss()
+          focusShell()
+          return
+        }
+        const choices = Array.from(ref.current.querySelectorAll('button:enabled'))
+        const n = choices.length
+        if (!n) return
+        const i = choices.indexOf(target)
+        const next = { Home: 0, End: n - 1, ArrowDown: (i + 1) % n, ArrowUp: i <= 0 ? n - 1 : i - 1 }[key]
+        if (typeof next === 'number') {
+          event.preventDefault()
+          choices[next].focus()
+        }
+      }
+      return h('div', {
+        ref, className: 'nc-actions', role: 'menu', tabIndex: -1, 'aria-label': page.label ?? menu.title,
+        style: S.menu, onKeyDown: keys,
+        onPointerDown: event => event.stopPropagation(),
+        onContextMenu: event => { event.preventDefault(); event.stopPropagation() },
+      }, [
+        (page.label || menu.title) && h('div', { key: 'target', className: 'nc-actions-title', title: page.label ?? menu.title }, page.label ?? menu.title),
+        ...choices.map((item, i) => item.separator
+          ? h('div', { key: i, role: 'separator', style: S.menuSep })
+          : h('button', {
+              key: i, type: 'button', role: item.checked === undefined ? 'menuitem' : 'menuitemcheckbox',
+              'aria-checked':item.checked, 'aria-haspopup':item.items ? 'menu' : undefined,
+              tabIndex: -1, disabled: !!item.disabled,
+              className: item.danger ? 'nc-danger' : undefined,
+              style: item.disabled ? { ...S.menuItem, ...S.menuItemOff } : S.menuItem,
+              onClick: () => activate(item),
+            }, item.back ? '‹' : Glyph(item.checked ? 'check' : item.glyph || 'puzzle', 15), item.label,
+            item.items && h('span', { style:{marginLeft:'auto'}, 'aria-hidden':true }, '›'))),
+      ])
     }
 
     function Panel() {
@@ -3905,15 +4136,12 @@ const thumbCache = new Map()
       // Which library column 1 points at, and which pack is unfolded in column 2.
       const [barSection, setBarSection] = useStored('barSection', null)
       const [openPack, setOpenPack] = useStored('openPack', null)
-      // The node library unfolds in the menu's own column instead of a band under it; inside the
-      // tree, `librarySourceOpen` is the library the source's own rows picked.
-      const [nodesOpen, setNodesOpen] = useStored('nodesOpen', false)
-      const [librarySourceOpen, setLibrarySourceOpen] = useStored('librarySourceOpen', null)
       // While the band retracts it stays mounted, so the reverse animation has something to play.
       const [bandClosing, setBandClosing] = React.useState(false)
       // The node a library row is pointing at; shown as a miniature beside the band.
       // The card owns the preview; the canvas only points it at a node.
       const setNodePreview = useStoredSetter('nodePreview')
+      const previewAnchor = React.useRef(null)
       // Open combo list for a widget: `{ nodeId, index, options, current, left, top, width }`.
       const [comboMenu, setComboMenu] = React.useState(null)
       // The node being dragged out of the library; the miniature follows the cursor instead.
@@ -3929,16 +4157,25 @@ const thumbCache = new Map()
       const [marquee, setMarquee] = React.useState(null)
       const marqueeRef = React.useRef(null)
       const [hoverPort, setHoverPort] = React.useState(null)
-      const [packs, setPacks] = useStored('packs', [])
-      // Local is the plugin's own node/workflow protocol; everything else is a backend's source.
-      const [activeSource, setActiveSource] = useStored('source', () => {
-        try {
-          const raw = localStorage.getItem(SOURCE_KEY)
-          return typeof raw === 'string' && raw !== '' ? raw : 'local'
-        } catch {
-          return 'local'
+      const [richViews, setRichViews] = React.useState(null)
+      const viewOffsets = React.useRef(new Map())
+      const [failedViews,setFailedViews] = React.useState(new Set())
+      const richLoads = React.useRef(0)
+      const parameterDrag = React.useRef(null)
+      React.useEffect(() => {
+        const release = () => { parameterDrag.current = null }
+        window.addEventListener('pointerup', release, true)
+        window.addEventListener('pointercancel', release, true)
+        window.addEventListener('blur', release)
+        return () => {
+          window.removeEventListener('pointerup', release, true)
+          window.removeEventListener('pointercancel', release, true)
+          window.removeEventListener('blur', release)
         }
-      })
+      }, [])
+      const [packs, setPacks] = useStored('packs', [])
+      const activeSource = 'local' // One Wire document store, regardless of pack provenance.
+      const [packSearch, setPackSearch] = React.useState('')
       const [packsReady, setPacksReady] = useStored('packsReady', false)
       // Model files for a pack's file-backed dropdowns, keyed `packId:folder`.
       const [fileLists, setFileLists] = useStored('fileLists', {})
@@ -3954,15 +4191,12 @@ const thumbCache = new Map()
       const [newWorkflowAsk, setNewWorkflowAsk] = React.useState(false)
       const menuShowing = barMenu !== null && barMenu.open === true
       const [currentWorkflow, setCurrentWorkflow] = useStored('currentWorkflow', loadStoredWorkflow)
-      // 事实归属 (the factual home): which library created this document. Fixed at creation and
-      // never reassigned — moving a document between libraries is a rebuild plus a delete, not a
-      // transfer. It decides where the file is saved, and it is not shown in the interface.
-      // 逻辑归属 (the reading, `canvasKind`) is derived from the nodes and is what the corner
-      // capsule reports. The two can disagree — a bug or an import can leave a document whose
-      // nodes no longer match its home — which is exactly why the reading is not the fact.
       const [currentHome, setCurrentHome] = useStored('currentHome', 'local')
       // The saved copy of that workflow; when the canvas differs from it the workflow is a draft.
       const [baseline, setBaseline] = useStored('baseline', loadBaseline)
+      const [inspectRun, setInspectRun] = React.useState(false)
+      const [saveIssue, setSaveIssue] = React.useState('')
+      const [unsaved, setUnsaved] = React.useState(false)
       // Runs known to the Host, newest first: mirrored from the run controller.
       const runController = getRunController()
       const [runs, setRuns] = React.useState(() => runController.snapshot().runs)
@@ -3972,10 +4206,9 @@ const thumbCache = new Map()
       // result in the canvas the user is looking at.
       const lastRunNameRef = React.useRef(null)
       // Each workflow keeps its own canvas document, so switching never duplicates or drops edits.
-      const workflowGraphsRef = React.useRef(getCanvasStore().ensure('workflowGraphs', new Map()))
-      // Every workflow that was opened or saved this session keeps its own saved copy, so
-      // switching back to an untouched one is still "saved", not "draft".
-      const workflowBaselinesRef = React.useRef(getCanvasStore().ensure('workflowBaselines', new Map()))
+      const docs = getCanvasStore().ensure('documentsV5', createDocumentStore)
+      if (docs.active === null) docs.active = docs.record(currentHome, currentWorkflow)
+      const activeDoc = docs.active
       // Naming dialog for "save" (when unnamed) and "save as": `{ mode, value, error }`.
       const [dialog, setDialog] = useStored('dialog', null)
       // The workflow row the pointer is on; its run control floats beside the menu.
@@ -3985,40 +4218,20 @@ const thumbCache = new Map()
       const [previewViewer, setPreviewViewer] = useStored('previewViewer', null)
       // Bumped when a preview thumbnail finishes decoding, so the tile can swap it in.
       const [thumbTick, setThumbTick] = React.useState(0)
-      // Backends are *services*: enabling one starts its server, so ComfyUI workflows can run while
-      // local workflows keep running on this plugin's own executor.
-      // status: idle (never started / stopped), starting (booting), ready (answering).
-      const [services, setServices] = React.useState(() => runController.snapshot().services)
-      const serviceStates = services
-      const setServiceStates = (mutator) => runController.updateServices(mutator)
-      // Ticks once a second while something is booting, so the icon can count the seconds.
-      const [serviceClock, setServiceClock] = React.useState(0)
-      const [remoteRun, setRemoteRun] = React.useState(() => runController.snapshot().remoteRun)
-      // Workflows that live in a backend (ComfyUI's own list), shown next to ours.
-      // Every source keeps its own list: a slot for "whichever source was looked at last" made one
-      // source's count collapse the moment another one was opened.
-      const [backendLists, setBackendLists] = useStored('backendLists', () => ({}))
-      // A registered source's own library, with the reading each document reports.
-      const [sourceLists, setSourceLists] = useStored('sourceLists', () => ({}))
 // Extension packages: the puzzle menu, the add dialog, and the list from the Host.
       const [extensions, setExtensions] = useStored('extensions', [])
+      const [removedBuiltins, setRemovedBuiltins] = React.useState([])
+      const inventoryVersion = React.useRef(0)
       const [extensionMenu, setExtensionMenu] = useStored('extensionMenu', false)
-      const [extensionDialog, setExtensionDialog] = useStored('extensionDialog', null)
+      const [extensionBusy, setExtensionBusy] = React.useState(false)
       // Format adapters contributed by extensions, e.g. the ComfyUI workflow reader/writer.
       const [adapters, setAdapters] = useStored('adapters', [])
       // Everything else an extension can add: node views, node menu items, toolbar actions,
       // panels. All of it is additive; none of it is required for a node to work.
-      const [extensionFeatures, setExtensionFeatures] = useStored('extensionFeatures', {
-        nodeViews: [],
-        nodeMenus: [],
-        toolbarActions: [],
-        panels: [],
-        hovers: [],
-        backends: [],
-        sources: [],
-      })
+      const [extensionFeatures, setExtensionFeatures] = React.useState(emptyFeatures)
+      const [extensionErrors, setExtensionErrors] = React.useState(() => Object.create(null))
       const [openPanels, setOpenPanels] = useStored('openPanels', [])
-      // The settings window is a canvas feature: extensions only add sections to it.
+      // Each extension owns a section even without custom fields.
       const [settingsDialog, setSettingsDialog] = useStored('settingsDialog', null)
       const [settingsDraft, setSettingsDraft] = React.useState({})
       const [settingsBusy, setSettingsBusy] = React.useState(false)
@@ -4032,10 +4245,8 @@ const thumbCache = new Map()
       const [extensionDrag, setExtensionDrag] = React.useState(null)
       const extensionMenuRef = React.useRef(null)
       const extensionDragRef = React.useRef(null)
-      // Reordering only starts after a deliberate hold; a click must keep toggling the service.
+      // Reordering starts after a deliberate hold.
       const extensionHoldTimerRef = React.useRef(0)
-      // A tile drag ends with a click; that click must not also start or stop a service.
-      const suppressTileClickRef = React.useRef(false)
 
       // Leaving the panel mid-press must not leave a hold timer behind.
       React.useEffect(() => () => {
@@ -4045,7 +4256,8 @@ const thumbCache = new Map()
       extensionsRef.current = extensions
       const extensionDropRef = React.useRef(null)
       // A canvas draft from the previous session, applied only after the packs can validate it.
-      const pendingDraftRef = React.useRef(readDraft())
+      const pendingDraftRef = React.useRef(undefined)
+      if (pendingDraftRef.current === undefined) pendingDraftRef.current = readDraft()
       const runHideTimerRef = React.useRef(0)
       // Flipped once the shell has been measured: the canvas size itself is never kept in state,
       // only the fact that a first paint has something to read.
@@ -4092,6 +4304,7 @@ const thumbCache = new Map()
       const dragRef = React.useRef(null)
       const miniDragRef = React.useRef(false)
       const miniGeomRef = React.useRef(null)
+      const miniNodesRef = React.useRef(new Map())
       const cancelEditRef = React.useRef(false)
       const clipRef = React.useRef(null)
       // True while the held right button has travelled far enough to mean "marquee".
@@ -4224,6 +4437,11 @@ const thumbCache = new Map()
         let pending = null
         let frame = 0
         const onWheel = (event) => {
+          if (event.target.closest?.('.nc-actions, .nc-properties')) return
+          const body = event.target.closest?.('[data-wire-body]')
+          if (body && !event.target.closest?.('[data-wire-drag]')) return
+          const output = event.target.closest?.('[data-wire-value]')
+          if (output && output.scrollHeight > output.clientHeight) return
           event.preventDefault()
           const rect = shell.getBoundingClientRect()
           const delta = Math.exp(-event.deltaY * 0.0016)
@@ -4254,39 +4472,40 @@ const thumbCache = new Map()
         // Comparing the canvas with its saved copy means serialising the whole graph, so it waits
         // for the pause instead of running on every frame of a drag.
         const timer = setTimeout(() => {
+          if (docs.active !== activeDoc || activeDoc.blocked || activeDoc.mutating) return
           const json = graphSignature(graphRef.current)
-          if (baseline !== null && baseline.name === currentWorkflow && baseline.json === json) {
+          if (activeDoc.saved?.json === json) {
             return
           }
           void autosaveWorkflow(currentWorkflow)
         }, 800)
         return () => clearTimeout(timer)
-      }, [graph, currentWorkflow, baseline])
+      }, [graph, currentWorkflow, currentHome, baseline, packsReady])
 
       React.useEffect(() => {
-        // Writing before the packs have filled the nodes in would store empty widget values.
-        if (packsReady !== true) return undefined
+        if (!packsReady) return undefined
         const timer = setTimeout(() => {
-          try {
-            localStorage.setItem(STORE_KEY, JSON.stringify({
-              v: 2,
-              ...serializeGraph(graph),
-              workflow: currentWorkflow,
-              pending: pendingSource,
-              home: currentHome,
-            }))
-          } catch {
-            // A full or disabled storage keeps the canvas alive for this session.
-          }
-        }, 350)
+          if (docs.active !== activeDoc) return
+          setUnsaved(activeDoc.name === null ? graph.nodes.length > 0 : graphSignature(graph) !== activeDoc.saved?.json)
+          try { checkpointDraft(activeDoc, graph) } catch (error) { setSaveIssue(error.message) }
+        }, 300)
         return () => clearTimeout(timer)
-      }, [graph, currentWorkflow, packsReady, pendingSource, currentHome])
+      }, [graph, currentWorkflow, packsReady, baseline, currentHome])
+
+      React.useEffect(() => {
+        const save = () => {
+          if (!docs.active?.graph) return
+          try { checkpointDraft(docs.active, docs.active.graph) } catch (error) { setSaveIssue(error.message) }
+        }
+        window.addEventListener('pagehide', save)
+        return () => { window.removeEventListener('pagehide', save); save() }
+      }, [docs])
 
       // The unnamed workflow has no file, so it lives in the in-memory cache: switching to another
       // workflow and back must not lose what was put in it.
       React.useEffect(() => {
         if (pendingSource === null || currentWorkflow !== null) return
-        workflowGraphsRef.current.set(UNNAMED_KEY, graph)
+        if (docs.active === activeDoc) activeDoc.graph = graph
       }, [pendingSource, currentWorkflow, graph])
 
       // The confirm/cancel pair belongs to the workflow list; leaving it closes the question.
@@ -4320,48 +4539,44 @@ const thumbCache = new Map()
         }
       }, [])
 
-      // The node library lives in the Host's `packs/` folder; the Host half serves it here. It is
-      // re-read whenever the menu opens, so a pack added on disk shows up without a reload.
-      // Cached backend shapes join the library at load, so remote nodes hydrate without a boot.
-      const loadRemotePacks = React.useCallback(() => {
-        try {
-          const raw = localStorage.getItem(REMOTE_PACK_KEY)
-          if (raw === null) return
-          const parsed = JSON.parse(raw)
-          const list = Array.isArray(parsed) ? parsed : []
-          const usable = list.filter((item) => item !== null && typeof item === 'object' && Array.isArray(item.nodes) === true)
-          if (usable.length === 0) return
-          const remote = usable[0].remote
-          const ids = new Set(usable.map((item) => item.id))
-          const replace = (current) => [
-            ...current.filter((item) => ids.has(item.id) !== true && item.remote !== remote),
-            ...usable,
-          ]
-          packsCache = replace(packsCache)
-          setPacks(replace)
-        } catch {
-          // A corrupt cache only costs the shapes until the next sync.
-        }
-      }, [])
-
+      // The enabled Host registry is authoritative, including removals.
       const loadPacks = React.useCallback(() => {
-        fetch('/node-canvas/packs', { cache: 'no-store' })
+        const ticket = ++richLoads.current
+        fetch('/node-canvas/wire/packs', { cache: 'no-store' })
           .then((response) => (response.ok === true ? response.json() : null))
           .then((payload) => {
-            if (payload === null || Array.isArray(payload.packs) !== true) return
-            // The Host's packs are authoritative, but packs a backend produced must survive a
-            // refresh: the library is re-read every time the menu opens.
-            const merged = (current) => {
-              const hostIds = new Set(payload.packs.map((pack) => pack.id))
-              const extras = current.filter((pack) => pack.remote !== undefined && hostIds.has(pack.id) !== true)
-              return [...payload.packs, ...extras]
-            }
-            // Graphs loaded before the packs arrive hydrate from this cache.
-            packsCache = merged(packsCache)
-            setPacks(merged)
+            if (!Array.isArray(payload?.packs)) throw new Error(tr('library.empty'))
+            if (ticket !== richLoads.current) return
+            const viewsUrl = '/node-canvas/wire/wire-views.mjs?v=owner-skin-1'
+            void import(/* @vite-ignore */ viewsUrl).then(async mod => {
+              const kit = mod.createViews(React)
+              const registry = new Map()
+              for (const pack of payload.packs) {
+                if (ticket !== richLoads.current) return
+                const definitions = pack.nodes.filter(def => def.view)
+                if (!definitions.length) continue
+                const version = definitions.find(def => def.viewVersion)?.viewVersion
+                let exports
+                if (version) {
+                  const url = '/node-canvas/wire/view.mjs?pack=' + encodeURIComponent(pack.id) + '&v=' + version
+                  try { exports = (await import(/* @vite-ignore */ url)).views }
+                  catch (error) { showNotice(pack.name + ' · ' + error.message) }
+                }
+                for (const def of definitions) {
+                  const component = def.view === 'standard' ? kit.UI.StandardNodeView : exports?.[def.view === true ? (def.localType ?? def.type) : def.view]
+                  if (typeof component === 'function') registry.set(def.type, { component, definition: mod.describe(def) })
+                  else showNotice(def.type + ' · ' + tr('wire.missingView'))
+                }
+              }
+              if (ticket === richLoads.current) { setFailedViews(new Set()); setRichViews({ ...kit, registry }) }
+            }).catch(error => showNotice(error.message))
+            packsCache = payload.packs
+            setPacks(payload.packs)
             setPacksReady(true)
           })
-          .catch(() => {
+          .catch((error) => {
+            if (ticket !== richLoads.current) return
+            showNotice(error.message)
             setPacksReady(true)
           })
       }, [])
@@ -4432,7 +4647,7 @@ const thumbCache = new Map()
 
       // The library lists files on disk, so it is refreshed whenever it is shown.
       const loadWorkflows = React.useCallback(() => {
-        fetch('/node-canvas/workflows', { cache: 'no-store' })
+        fetch('/node-canvas/wire/workflows', { cache: 'no-store' })
           .then((response) => (response.ok === true ? response.json() : null))
           .then((payload) => {
             if (payload === null || Array.isArray(payload.workflows) !== true) return
@@ -4453,8 +4668,6 @@ const thumbCache = new Map()
         // Subscribing is the panel's only job here: polling continues while it is unmounted.
         return runController.subscribe((snapshot) => {
           setRuns(snapshot.runs)
-          setRemoteRun(snapshot.remoteRun)
-          setServices(snapshot.services)
         })
       }, [runController])
 
@@ -4463,8 +4676,7 @@ const thumbCache = new Map()
         for (const run of runs) {
           // This canvas' own runs: a workflow's runs belong to the workflow; a draft follows the
           // workflow it most recently started from the library.
-          const belongs = run.workflow === currentWorkflow
-            || (currentWorkflow === null && run.workflow === lastRunNameRef.current)
+          const belongs = (run.home ?? 'local') === currentHome && currentWorkflow !== null && run.workflow === currentWorkflow
           if (belongs !== true) continue
           if (newest === null || run.startedAt > newest.startedAt) newest = run
         }
@@ -4485,7 +4697,7 @@ const thumbCache = new Map()
         return () => {
           alive = false
         }
-      }, [runs, currentWorkflow])
+      }, [runs, currentWorkflow, currentHome])
 
       React.useEffect(() => {
         loadPacks()
@@ -4494,9 +4706,6 @@ const thumbCache = new Map()
       // A stored UI may have been captured mid-animation or mid-request; settle it on mount.
       React.useEffect(() => {
         if (barMenu !== null && (barMenu.open !== true || typeof barMenu.split !== 'number')) setBarMenu(null)
-        if (extensionDialog !== null && extensionDialog.busy === true) {
-          setExtensionDialog((current) => (current === null ? current : { ...current, busy: false }))
-        }
       }, [])
 
       // The signed-in DSH account supplies the avatar; signed out simply leaves the ring empty.
@@ -4523,7 +4732,7 @@ const thumbCache = new Map()
       }, [])
 
       /** What an adapter cannot know by itself: geometry and canvas-side helpers. */
-      function adapterContext() {
+      function adapterContext(ownerId) {
         return {
           nodeHeight,
           presetOf,
@@ -4535,18 +4744,47 @@ const thumbCache = new Map()
           widgetNamesOf: (node) => {
             const names = widgetSpecsOf(node).map((spec) => spec.name)
             const hasOrigin = typeof node?.origin === 'string' && node.origin !== ''
-            return hasOrigin === true || names.length > 0 ? names : widgetNamesForType(node?.type, libraries)
+            if (hasOrigin || names.length > 0) return names
+            if (ownerId && ownerId !== 'local') {
+              const remote = librariesOf(packs.filter((pack) => pack.remote === ownerId))
+              return widgetNamesForType(node?.type, remote)
+            }
+            return widgetNamesForType(node?.type, libraries)
           },
           widgetValues: (node) => widgetSpecsOf(node)
             .map((spec) => (Array.isArray(node.widgets) ? node.widgets[spec.index] : undefined)),
         }
       }
 
-      // Adapters are ES modules served by the extension that owns them. An extension receives a
-      // small API and registers what it adds, so it enhances the canvas instead of replacing it.
-      //
-      // Priority: the list arrives highest-first. Modules load bottom-up (lowest first) and the
-      // collected registrations are reversed, so the highest extension wins any conflict.
+      function emptyFeatures() {
+        return { nodeViews: [], nodeMenus: [], nodeOptions: [], toolbarActions: [], panels: [], hovers: [], commands: [], listeners: [] }
+      }
+      const designer = React.useRef(null)
+      designer.current = {
+        nodeContext, callNode,
+        ownerOf: node => nodeContribution(definitionFor(node), extensionFeatures.nodeOptions),
+        snapshot: () => clone(serializeGraph(graphRef.current)),
+        workflow: () => docs.active.name,
+        selection: () => [...selectionRef.current],
+        notify: showNotice,
+        move(positions) {
+          let changed = false
+          const nodes = graphRef.current.nodes.map(node => {
+            const point = positions?.[node.id]
+            if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return node
+            changed = true
+            return { ...node, x: point.x, y: point.y }
+          })
+          if (changed) { pushHistory(); updateGraph({ nodes }) }
+        },
+      }
+      React.useEffect(() => {
+        for (const { run } of extensionFeatures.listeners) {
+          try { Promise.resolve(run(designer.current.snapshot())).catch(error => showNotice(error.message)) }
+          catch (error) { showNotice(error.message) }
+        }
+      }, [graph, extensionFeatures.listeners])
+
       const extensionSessionRef = React.useRef({ version: 0, disposers: [] })
       const extensionLoadVersionRef = React.useRef(0)
 
@@ -4566,74 +4804,96 @@ const thumbCache = new Map()
           }
           const previous = extensionSessionRef.current
           extensionSessionRef.current = { version, disposers: [] }
+          setExtensionFeatures(emptyFeatures())
+          setAdapters([])
           await disposeExtensionList(previous.disposers)
-          const formats = []
-          const features = {
-            nodeViews: [], nodeMenus: [], toolbarActions: [], panels: [], hovers: [], backends: [], sources: [],
-          }
-          const sources = [...(payload?.extensions ?? [])].reverse()
-          for (const extension of sources) {
-            if (typeof extension.client !== 'string' || extension.client === '') continue
+          const formats = [], features = emptyFeatures(), errors = Object.create(null)
+          for (const extension of payload.extensions) {
+            if (version !== extensionLoadVersionRef.current) break
+            if (extension.retired || extension.enabled === false || !extension.client) continue
+            const own = emptyFeatures(), ownedFormats = [], cleanup = []
+            const prefix = extension.id + '/'
+            const storeKey = key => 'canvas.ext:' + prefix + key
+            const add = (list, item, check) => {
+              if (!item || !check(item)) throw new Error('Invalid registration in ' + extension.id)
+              list.push({ ...item, extension: extension.id })
+            }
+            const registerNodeView = view => add(own.nodeViews, view, v => typeof v.type === 'string' && typeof v.render === 'function')
+            const registerNodeMenu = item => add(own.nodeMenus, item, v => typeof v.label === 'string' && typeof v.run === 'function')
+            const registerToolbarAction = action => add(own.toolbarActions, { ...action, id: prefix + action.id }, v => typeof v.run === 'function')
+            const registerPanel = panel => {
+              if (!panel?.id) throw new Error('Panel ID required')
+              add(own.panels, { ...panel, id: prefix + panel.id }, v => typeof v.render === 'function')
+            }
             try {
               const url = new URL('/node-canvas/extension-file?id=' + encodeURIComponent(extension.id)
                 + '&path=' + encodeURIComponent(extension.client)
                 + '&v=' + encodeURIComponent(String(extension.version ?? 0)), location.href).href
               const module = await import(/* @vite-ignore */ url)
-              const add = (list, item, check) => {
-                if (item !== null && typeof item === 'object' && check(item)) list.push({ ...item, extension: extension.id })
-              }
-              if (typeof module.setup === 'function') {
-                const returned = await module.setup({
+              if (version !== extensionLoadVersionRef.current) break
+              const setup = module.activate ?? module.setup
+              if (typeof setup === 'function') {
+                const returned = await setup({
                   id: extension.id,
                   name: extension.name,
-                  // Bumped when the contract gains something an extension must know about.
-                  apiVersion: 1,
+                  apiVersion: 2,
                   React,
-                  registerWorkflowFormat: (format) => add(formats, format, (value) => typeof value.parse === 'function'),
-                  registerNodeView: (view) => add(features.nodeViews, view, (value) => typeof value.type === 'string' && typeof value.render === 'function'),
-                  registerNodeMenu: (item) => add(features.nodeMenus, item, (value) => typeof value.label === 'string' && typeof value.run === 'function'),
-                  registerToolbarAction: (action) => add(features.toolbarActions, action, (value) => typeof value.run === 'function'),
-                  registerPanel: (panel) => add(features.panels, panel, (value) => typeof value.id === 'string' && typeof value.render === 'function'),
-                  registerExtensionHover: (hover) => add(features.hovers, hover, (value) => typeof value.render === 'function'),
-                  /** An execution backend: the canvas keeps editing, this runs the graph. */
-                  registerBackend: (backend) => add(features.backends, backend, (value) => typeof value.id === 'string' && typeof value.start === 'function'),
-                  /**
-                   * A source of its own: a library an extension manages, with its own rules. The
-                   * canvas reads and writes its documents through the methods it is given.
-                   */
-                  registerSource: (source) => add(features.sources, source, (value) => typeof value.id === 'string'
-                    && typeof value.listWorkflows === 'function'
-                    && typeof value.writeWorkflow === 'function'),
+                  registerWorkflowFormat: format => add(ownedFormats, format, v => typeof v.parse === 'function'),
+                  registerNodeView,
+                  registerNodeMenu,
+                  registerToolbarAction,
+                  registerPanel,
+                  registerExtensionHover: hover => add(own.hovers, hover, v => typeof v.render === 'function'),
+                  views: { register: registerNodeView },
+                  menus: { register: registerNodeMenu },
+                  nodes: { register: options => {
+                    const { pack = 'main', type, skin, menu } = options ?? {}
+                    if (![pack,type].every(v => typeof v === 'string' && v.trim() && !v.includes('/'))
+                      || own.nodeOptions.some(r => r.pack === pack && r.type === type)) {
+                      throw Error('Invalid or duplicate node registration: ' + extension.id + '/' + pack + '/' + type)
+                    }
+                    own.nodeOptions.push({ extension:extension.id, pack, type, skin, menu })
+                  } },
+                  toolbar: { register: registerToolbarAction },
+                  panels: { register: registerPanel },
+                  commands: { register: cmd => add(own.commands, cmd, v => typeof v.label === 'string' && typeof v.run === 'function') },
+                  events: { on: (event, run) => add(own.listeners, { run }, () => event === 'change' && typeof run === 'function') },
+                  canvas: { move: positions => designer.current.move(positions), selection: () => designer.current.selection() },
+                  documents: { snapshot: () => designer.current.snapshot(), name: () => designer.current.workflow() },
+                  notify: message => designer.current.notify(String(message)),
+                  storage: {
+                    get: key => JSON.parse(localStorage.getItem(storeKey(key)) ?? 'null'),
+                    set: (key, value) => localStorage.setItem(storeKey(key), JSON.stringify(value)),
+                    remove: key => localStorage.removeItem(storeKey(key)),
+                  },
+                  settings: { read: async () => {
+                    const res = await fetch('/node-canvas/extensions/settings?id=' + encodeURIComponent(extension.id), { cache: 'no-store' })
+                    if (!res.ok) throw new Error('HTTP ' + res.status)
+                    return (await res.json()).values
+                  } },
+                  onDispose: fn => { if (typeof fn === 'function') cleanup.push(fn) },
                 })
-                if (typeof returned === 'function') disposers.push(returned)
-                else if (returned !== null && typeof returned === 'object' && typeof returned.dispose === 'function') {
-                  disposers.push(() => returned.dispose())
-                }
-              } else if (module.adapter !== null && typeof module.adapter === 'object') {
-                // One-release compatibility with the first adapter-only shape.
-                add(formats, module.adapter, (value) => typeof value.parse === 'function')
-              }
-            } catch {
-              // A broken extension simply takes no part.
+                if (typeof returned === 'function') cleanup.push(returned)
+                else if (typeof returned?.dispose === 'function') cleanup.push(() => returned.dispose())
+              } else if (module.adapter) add(ownedFormats, module.adapter, v => typeof v.parse === 'function')
+              else throw new Error('Missing activate(ctx)')
+              for (const key of Object.keys(own)) features[key].push(...own[key])
+              formats.push(...ownedFormats)
+              disposers.push(...cleanup)
+            } catch (error) {
+              await disposeExtensionList(cleanup)
+              errors[extension.id] = String(error?.message ?? error)
             }
           }
-          if (version !== extensionLoadVersionRef.current) {
-            await disposeExtensionList(disposers)
-            return
-          }
+          if (version !== extensionLoadVersionRef.current) return await disposeExtensionList(disposers)
           extensionSessionRef.current.disposers = disposers
-          setAdapters(formats.reverse())
-          setExtensionFeatures({
-            nodeViews: features.nodeViews.reverse(),
-            nodeMenus: features.nodeMenus.reverse(),
-            toolbarActions: features.toolbarActions.reverse(),
-            panels: features.panels.reverse(),
-            hovers: features.hovers.reverse(),
-            backends: features.backends.reverse(),
-            sources: features.sources.reverse(),
-          })
-        } catch {
+          setExtensionErrors(errors)
+          setAdapters(formats)
+          setExtensionFeatures(features)
+          setOpenPanels(ids => ids.filter(id => features.panels.some(p => p.id === id)))
+        } catch (error) {
           await disposeExtensionList(disposers)
+          showNotice(error.message)
         }
       }, [])
 
@@ -4712,8 +4972,9 @@ const thumbCache = new Map()
             : {
                 id: runDetail.id,
                 workflow: runDetail.workflow,
-                status: runDetail.status,
-                error: runDetail.error ?? null,
+                status: runDetail.nodes?.[node?.id]?.status ?? runDetail.status,
+                runStatus: runDetail.status,
+                error: runDetail.nodes?.[node?.id]?.error ?? runDetail.error ?? null,
               }),
           runInput: (name) => {
             if (node === undefined || runDetail === null || typeof runDetail.inputs !== 'object') return undefined
@@ -4744,10 +5005,11 @@ const thumbCache = new Map()
       }
 
       /** Render an extension's extra node area; a throwing view must not take the canvas down. */
-      function renderNodeView(node, view) {
+      function renderNodeView(node, view, skin) {
         try {
           return view.render({
             node,
+            skin,
             React,
             helpers: extensionHelpers(node),
             setWidget: (name, value) => {
@@ -4781,10 +5043,13 @@ const thumbCache = new Map()
 
       // The list feeds both the puzzle menu and the pack loader, so it is read on mount.
       const loadExtensions = React.useCallback(() => {
-        fetch('/node-canvas/extensions', { cache: 'no-store' })
+        const ticket = ++inventoryVersion.current
+        return fetch('/node-canvas/extensions', { cache: 'no-store' })
           .then((response) => (response.ok === true ? response.json() : null))
           .then((payload) => {
-            if (payload !== null && Array.isArray(payload.extensions)) setExtensions(payload.extensions)
+            if (ticket !== inventoryVersion.current || !Array.isArray(payload?.extensions)) return
+            setExtensions(payload.extensions.filter(x => !x.retired))
+            setRemovedBuiltins(payload.removedBuiltins ?? [])
           })
           .catch(() => {
             // A Host that does not answer simply leaves the list as it was.
@@ -4809,24 +5074,45 @@ const thumbCache = new Map()
         }
         const files = []
         const walk = async (entry, prefix) => {
+          if (/^(?:\.|node_modules$|workflows?$|settings\.|credentials?\.|config\.|secrets?\.|data$|outputs?$|logs?$|cache$|storage$)/i.test(entry.name)) return
           if (entry.isFile === true) {
             const file = await new Promise((resolve, reject) => entry.file(resolve, reject))
-            if (/\.(json|mjs|js|md|txt|ya?ml)$/i.test(file.name) !== true) return
-            files.push({ path: prefix + file.name, text: await file.text() })
+            if (!/^(?:extension|pack)\.json$|\.(?:m?js|cjs|css|svg|png|jpe?g|webp|gif)$/i.test(file.name)) return
+            if (file.size > 512 * 1024 || files.length >= 200) throw new Error(tr('extensions.invalid'))
+            if (/\.(?:svg|png|jpe?g|webp|gif)$/i.test(file.name)) {
+              files.push({ path: prefix + file.name, artwork: file })
+            } else files.push({ path: prefix + file.name, text: await file.text() })
             return
           }
           if (entry.isDirectory !== true) return
           const reader = entry.createReader()
-          const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject))
-          for (const child of batch) await walk(child, prefix + entry.name + '/')
+          while (true) {
+            const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject))
+            if (!batch.length) break
+            for (const child of batch) await walk(child, prefix + entry.name + '/')
+          }
         }
         for (const entry of entries) await walk(entry, '')
         if (files.length === 0) throw new Error(tr('extensions.needFiles'))
-        return files
+        const base = entries.length === 1 && entries[0].isDirectory ? entries[0].name + '/' : ''
+        const manifest = files.find(f => f.path === base + 'extension.json') ?? files.find(f => f.path === base + 'pack.json')
+        const icon = manifest && JSON.parse(manifest.text)?.icon
+        const artwork = typeof icon === 'string' ? files.find(f => f.artwork && f.path === base + icon.replace(/^\.\//, '')) : null
+        if (artwork) {
+          const bytes = new Uint8Array(await artwork.artwork.arrayBuffer())
+          let binary = ''
+          for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+          artwork.base64 = btoa(binary)
+          delete artwork.artwork
+        }
+        return files.filter(f => !f.artwork)
       }
 
-      async function installExtensionBody(body) {
-        setExtensionDialog((current) => (current === null ? current : { ...current, busy: true, error: null }))
+      async function installExtensionBody(body, creating = false) {
+        if (extensionBusy) return
+        if (!creating && !window.confirm(tr('extensions.trust'))) return
+        setExtensionBusy(true)
+        setSettingsError(null)
         try {
           const response = await fetch('/node-canvas/extensions', {
             method: 'POST',
@@ -4835,34 +5121,47 @@ const thumbCache = new Map()
           })
           const payload = await response.json().catch(() => null)
           if (response.ok !== true) throw new Error(payload?.error ?? 'HTTP ' + response.status)
-          setExtensionDialog(null)
           showNotice(tr('extensions.registered', { name: payload?.extension?.name ?? body.name ?? '' }))
-          loadExtensions()
+          await loadExtensions()
+          selectSettings(payload.extension.id)
           loadPacks()
           await loadAdapters()
         } catch (error) {
-          setExtensionDialog((current) => (current === null ? current : { ...current, busy: false, error: error.message }))
+          extensionFailure(error)
+        } finally {
+          setExtensionBusy(false)
         }
       }
 
       async function registerExtensionPath(value) {
         const target = String(value ?? '').trim()
         if (target === '') {
-          setExtensionDialog((current) => (current === null ? current : { ...current, error: tr('extensions.needPath') }))
+          setSettingsError(tr('extensions.needPath'))
           return
         }
         await installExtensionBody({ path: target })
       }
 
-      async function removeExtension(id) {
+      async function changeExtensionRegistration(id, restore = false) {
+        if (extensionBusy) return
+        setExtensionBusy(true)
+        setSettingsError(null)
         try {
-          const response = await fetch('/node-canvas/extensions/' + encodeURIComponent(id), { method: 'DELETE' })
-          if (response.ok !== true) throw new Error('HTTP ' + response.status)
-          loadExtensions()
+          const response = restore
+            ? await fetch('/node-canvas/extensions/restore', {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }),
+              })
+            : await fetch('/node-canvas/extensions/' + encodeURIComponent(id), { method: 'DELETE' })
+          const result = await response.json()
+          if (!response.ok || !result.ok) throw new Error(result.error || 'HTTP ' + response.status)
+          await loadExtensions()
+          selectSettings(restore ? id : EXTENSIONS_SECTION)
           loadPacks()
           await loadAdapters()
         } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
+          extensionFailure(error)
+        } finally {
+          setExtensionBusy(false)
         }
       }
 
@@ -4871,14 +5170,37 @@ const thumbCache = new Map()
       }, [loadWorkflows])
 
       React.useEffect(() => {
-        loadRemotePacks()
         loadPacks()
-      }, [loadRemotePacks, loadPacks])
+        return () => { richLoads.current++ }
+      }, [loadPacks])
 
       // The menu owns two bands of the panel. Its geometry is CSS on the page, so a window resize
       // needs no listener here: the browser re-evaluates the calc itself.
 
-      function select(next) {
+      const [, redrawStack] = React.useState(0)
+      const layers = nodeStack(activeDoc)
+      React.useLayoutEffect(() => {
+        viewOffsets.current.clear()
+      }, [activeDoc])
+      const linkedPorts = React.useMemo(() => {
+        const index = new Map()
+        for (const link of graph.links) for (const [id, port] of [link.from, link.to]) {
+          if (!index.has(id)) index.set(id, new Set())
+          index.get(id).add(port)
+        }
+        return index
+      }, [graph.links])
+      const drawnHeights = new Map()
+      function raiseNodes(ids) {
+        if (raiseInStack(docs.active, graphRef.current.nodes, ids)) redrawStack(value => value + 1)
+      }
+
+      function select(next, lift = true) {
+        if (lift && next.size) {
+          const ids = new Set()
+          for (const key of next) if (key.startsWith('n:')) ids.add(key.slice(2))
+          if (ids.size) raiseNodes(ids)
+        }
         selectionRef.current = next
         setSelection(next)
       }
@@ -4892,13 +5214,14 @@ const thumbCache = new Map()
         // Callers only describe nodes and links; the document-level fields survive the update.
         const merged = { ...graphRef.current, ...next }
         graphRef.current = merged
+        docs.active.graph = merged
         setGraph(merged)
       }
 
       function pushHistory() {
         const current = historyRef.current
         applyHistory({
-          past: [...current.past, JSON.stringify(graphRef.current)].slice(-60),
+          past: [...current.past, JSON.stringify(serializeGraph(graphRef.current))].slice(-60),
           future: [],
         })
       }
@@ -4909,7 +5232,7 @@ const thumbCache = new Map()
         const snapshot = current.past[current.past.length - 1]
         applyHistory({
           past: current.past.slice(0, -1),
-          future: [JSON.stringify(graphRef.current), ...current.future],
+          future: [JSON.stringify(serializeGraph(graphRef.current)), ...current.future],
         })
         updateGraph(normalizeGraph(JSON.parse(snapshot)))
         select(new Set())
@@ -4922,7 +5245,7 @@ const thumbCache = new Map()
         if (current.future.length === 0) return
         const snapshot = current.future[0]
         applyHistory({
-          past: [...current.past, JSON.stringify(graphRef.current)],
+          past: [...current.past, JSON.stringify(serializeGraph(graphRef.current))],
           future: current.future.slice(1),
         })
         updateGraph(normalizeGraph(JSON.parse(snapshot)))
@@ -4988,22 +5311,6 @@ const thumbCache = new Map()
 
       function pasteClipboard(payload, offset) {
         if (payload === null || payload === undefined || payload.nodes.length === 0) return 0
-        const kind = canvasKind(graphRef.current)
-        if (kind === 'mixed') {
-          showNotice(tr('notice.mixedCanvas'))
-          return 0
-        }
-        if ((kind === 'remote' || kind === 'local') && documentAllowsMixed() === false) {
-          // A node with no origin is not foreign, it is undecided: the effect stamps it afterwards.
-          const foreign = payload.nodes.some((node) => {
-            const owner = originKind(node.origin)
-            return owner !== null && owner !== kind
-          })
-          if (foreign) {
-            showNotice(kind === 'remote' ? tr('notice.remoteOnly') : tr('notice.localOnly'))
-            return 0
-          }
-        }
         pushHistory()
         const current = graphRef.current
         const delta = typeof offset === 'number' ? offset : 28
@@ -5238,7 +5545,6 @@ const thumbCache = new Map()
           ...(typeof def.resource === 'string' && def.resource !== ''
             ? { resource: def.resource }
             : {}),
-          color: null,
           inputs: [],
           outputs: [],
         }
@@ -5247,7 +5553,6 @@ const thumbCache = new Map()
 
       /** Place a node declared by a library pack, centred on `at` (the view centre by default). */
       function createFromType(entry, at) {
-        if (rejectMixedNode(entry.pack)) return
         const current = graphRef.current
         const currentView = viewRef.current
         const stagger = (current.nodes.length % 6) * 24
@@ -5283,9 +5588,7 @@ const thumbCache = new Map()
               ? { ...node, inputs: node.inputs.filter((port) => port.id !== portId) }
               : { ...node, outputs: node.outputs.filter((port) => port.id !== portId) }
           }),
-          links: current.links.filter((link) => (kind === 'in'
-            ? !(link.to[0] === nodeId && link.to[1] === portId)
-            : !(link.from[0] === nodeId && link.from[1] === portId))),
+          links: current.links.filter(link => !touchesPort(link, nodeId, portId)),
         })
       }
 
@@ -5411,17 +5714,6 @@ const thumbCache = new Map()
         return true
       }
 
-      function setNodeColor(nodeId, color) {
-        const current = graphRef.current
-        const node = current.nodes.find((item) => item.id === nodeId)
-        if (node === undefined || node.color === color) return
-        beginPropsEdit()
-        updateGraph({
-          nodes: current.nodes.map((item) => (item.id === nodeId ? { ...item, color } : item)),
-          links: current.links,
-        })
-      }
-
       function renamePort(nodeId, kind, portId, name) {
         const text = name.trim()
         if (text === '') return
@@ -5467,38 +5759,30 @@ const thumbCache = new Map()
 
       function disconnectPort(nodeId, kind, portId) {
         const current = graphRef.current
-        const links = current.links.filter((link) => (kind === 'in'
-          ? !(link.to[0] === nodeId && link.to[1] === portId)
-          : !(link.from[0] === nodeId && link.from[1] === portId)))
+        const links = current.links.filter(link => !touchesPort(link, nodeId, portId))
         if (links.length === current.links.length) return
         pushHistory()
         updateGraph({ nodes: current.nodes, links })
       }
 
+      function touchesPort(link, id, port) {
+        return (link.from[0] === id && link.from[1] === port) || (link.to[0] === id && link.to[1] === port)
+      }
+
+      function canJoin(graph, a, b) {
+        if (a.nodeId === b.nodeId && a.portId === b.portId) return false
+        return !graph.links.some(link => touchesPort(link, a.nodeId, a.portId) && touchesPort(link, b.nodeId, b.portId))
+      }
+
       function connect(origin, target) {
-        const out = origin.kind === 'out' ? origin : target
-        const input = origin.kind === 'in' ? origin : target
-        if (out.kind !== 'out' || input.kind !== 'in') return false
-        const current = graphRef.current
-        const outNode = current.nodes.find((node) => node.id === out.nodeId)
-        const inNode = current.nodes.find((node) => node.id === input.nodeId)
-        if (outNode === undefined || inNode === undefined || outNode.id === inNode.id) return false
-        const outPort = outNode.outputs.find((port) => port.id === out.portId)
-        const inPort = inNode.inputs.find((port) => port.id === input.portId)
-        if (outPort === undefined || inPort === undefined) return false
-        if (!compatible(outPort.type, inPort.type)) {
-          showNotice(tr('notice.typeMismatch', { from: outPort.type, to: inPort.type }))
+        const graph = graphRef.current
+        if (!canJoin(graph, origin, target)) {
+          if (origin.portId !== target.portId || origin.nodeId !== target.nodeId) showNotice(tr('wire.duplicate'))
           return false
         }
         pushHistory()
-        const existing = current.links.find((link) => link.to[0] === input.nodeId && link.to[1] === input.portId)
-        updateGraph({
-          nodes: current.nodes,
-          links: [
-            ...current.links.filter((link) => link !== existing),
-            { id: uid('l'), from: [out.nodeId, out.portId], to: [input.nodeId, input.portId] },
-          ],
-        })
+        updateGraph({ ...graph, links: [...graph.links, { id: uid('l'),
+          from: [origin.nodeId, origin.portId], to: [target.nodeId, target.portId] }] })
         return true
       }
 
@@ -5510,16 +5794,23 @@ const thumbCache = new Map()
 
       function portAt(gx, gy) {
         const radius = 13 / viewRef.current.k
+        const cover = nodeAtPoint({ x: gx, y: gy })
+        const minLayer = cover ? layers.get(cover.id) ?? 0 : -1
         let best = null
         let bestDistance = Infinity
+        let passedCover = !cover
         for (const node of graphRef.current.nodes) {
+          if (node === cover) passedCover = true
+          const depth = layers.get(node.id) ?? 0
+          if (depth < minLayer || (depth === minLayer && !passedCover)) continue
           for (const kind of ['in', 'out']) {
             const list = kind === 'in' ? node.inputs : node.outputs
             for (const port of list) {
               const anchor = portAnchor(node, kind, port.id)
               if (anchor === null) continue
               const distance = Math.hypot(anchor.x - gx, anchor.y - gy)
-              if (distance <= radius && distance < bestDistance) {
+              if (distance <= radius && (distance < bestDistance ||
+                (distance === bestDistance && depth >= (layers.get(best?.nodeId) ?? 0)))) {
                 bestDistance = distance
                 best = { nodeId: node.id, kind, portId: port.id }
               }
@@ -5561,10 +5852,13 @@ const thumbCache = new Map()
           showNotice(tr('notice.needType', { n: untyped.length }))
           return
         }
-        const adapter = adapters[0]
-        const workflow = adapter !== undefined && typeof adapter.serialize === 'function'
-          ? adapter.serialize(current, adapterContext())
-          : { format: 'node-canvas-workflow', version: 1, name: currentWorkflow ?? 'canvas', graph: current }
+        let workflow
+        try {
+          workflow = (await convertWire({ graph: serializeGraph(current) })).document
+        } catch (error) {
+          showNotice(tr('notice.saveFailed', { message: error.message }))
+          return
+        }
         const text = JSON.stringify(workflow, null, 2)
         const base = currentWorkflow === null ? 'canvas-workflow' : currentWorkflow
         const suggested = base + '-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json'
@@ -5578,7 +5872,7 @@ const thumbCache = new Map()
             const writable = await handle.createWritable()
             await writable.write(text)
             await writable.close()
-            showNotice(tr('notice.exported', { n: workflow.nodes.length }))
+            showNotice(tr('notice.exported', { n: current.nodes.length }))
             return
           } catch (error) {
             // Cancelling the dialog is not a failure; anything else falls back to a download.
@@ -5593,7 +5887,7 @@ const thumbCache = new Map()
         anchor.download = suggested
         anchor.click()
         setTimeout(() => URL.revokeObjectURL(url), 4000)
-        showNotice(tr('notice.exported', { n: workflow.nodes.length }))
+        showNotice(tr('notice.exported', { n: current.nodes.length }))
       }
 
       /** Null when the name is usable as a workflow name, else the reason. */
@@ -5605,115 +5899,101 @@ const thumbCache = new Map()
         return null
       }
 
-      /** The workflow format that belongs to that backend's extension. */
-      function adapterFor(owner) {
-        const match = adapters.find((adapter) => adapter.extension === owner.extension)
-        if (match !== undefined) return match
-        return adapters.length === 1 ? adapters[0] : undefined
-      }
-
-      /**
-       * A mapped workflow lives on its backend. Saving writes the backend's own file and leaves no
-       * copy in the local library, so the two lists cannot drift apart.
-       */
-      async function saveMappedWorkflow(name, options) {
-        const graph = graphRef.current
-        // The document's home names the backend that owns it; node origins are not consulted here.
-        const owner = backendOfHome(currentHome)
-        if (owner === null) {
-          showNotice(tr('notice.homeUnavailable'))
-          return false
-        }
-        if (isServiceReady(owner.id) !== true) {
-          showNotice(tr('notice.backendNeeded', { name: owner.name ?? owner.id }))
-          return false
-        }
-        const adapter = adapterFor(owner)
-        if (adapter === undefined || typeof adapter.serialize !== 'function') {
-          showNotice(tr('notice.writeBackFailed', { message: tr('notice.noBackendForGraph') }))
-          return false
-        }
-        const asCopy = options?.asCopy === true
-        const mapped = typeof graph.extra?.comfyuiSource === 'string' && graph.extra.comfyuiSource.trim() !== ''
-          ? graph.extra.comfyuiSource.trim()
-          : null
-        const target = asCopy === true || mapped === null ? name : mapped
-        try {
-          await owner.writeWorkflow(target, adapter.serialize(graph, adapterContext()))
-        } catch (error) {
-          showNotice(tr('notice.writeBackFailed', { message: error.message }))
-          return false
-        }
-        updateGraph({
-          extra: { ...(graph.extra ?? {}), comfyuiSource: target },
-        })
-        // The canvas has a file now: it is an ordinary workflow from here on.
-        workflowGraphsRef.current.delete(UNNAMED_KEY)
-        setPendingSource(null)
-        setCurrentWorkflow(target)
-        const savedCopy = { name: target, json: graphSignature(graphRef.current) }
-        setBaseline(savedCopy)
-        storeBaseline(savedCopy)
-        showNotice(tr('notice.writeBackDone', { name: target }))
-        void loadBackendWorkflows(owner.id)
-        return true
-      }
-
-      /**
-       * Write the canvas back into the workflow it is bound to. The canvas *is* that workflow, so
-       * this is not a "save" the user asks for: it is the edit taking effect.
-       */
-      async function autosaveWorkflow(name) {
-        if (name === null) return
-        // A document that belongs to a backend is written back by hand, never in the background.
-        const home = currentHome
-        if (isBackendHome(home)) return
-        try {
-          await writeDocument(home, name, graphRef.current)
-          const savedCopy = { name, json: graphSignature(graphRef.current) }
-          if (home === 'local') {
-            workflowGraphsRef.current.set(name, graphRef.current)
-            workflowBaselinesRef.current.set(name, savedCopy.json)
-          } else {
-            void loadSourceWorkflows(home)
+      function activateDocument(doc, graph) {
+        docs.opening += 1
+        const old = docs.active
+        if (old !== doc) {
+          if (!old.removed && old.graph && (old.name !== null || docs.pending === old)) {
+            try { checkpointDraft(old, old.graph) } catch (error) { showNotice(error.message) }
           }
-          setBaseline(savedCopy)
-          storeBaseline(savedCopy)
-        } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
+          old.graph = graphRef.current
+          old.history = historyRef.current
         }
+        docs.active = doc
+        doc.graph = graph
+        applyHistory(doc.history ?? { past: [], future: [] })
+        graphRef.current = graph
+        setGraph(graph)
+        setCurrentHome(doc.home)
+        setCurrentWorkflow(doc.name)
+        setBaseline(doc.saved)
+        setSaveIssue(doc.blocked ? tr('notice.paused') : '')
+        if (doc.saved) storeBaseline(doc.saved)
+        else clearBaseline()
+        setPendingSource(docs.pending?.home ?? null)
+        select(new Set())
+        setEditing(null)
+        setProps(null)
+        setRunDetail(null)
+        setRunHover(null)
       }
 
-      /** Write the canvas document into the workflow library under `name`. */
+      function refreshLibrary(home) {
+        if (home === 'local') void loadWorkflows()
+      }
+
+      // Capture both graph and identity before waiting. No callback may retarget a different tab.
       async function writeWorkflow(name, options) {
-        // Where the file goes is the document's factual home, never what it happens to contain: a
-        // workflow created in a backend's list is saved there even when every node in it is local.
-        const home = currentHome
-        if (isBackendHome(home)) {
-          return await saveMappedWorkflow(name, options)
+        const source = activeDoc
+        if (docs.active !== source || source.mutating || source.savingAs) return false
+        const home = source.home
+        const creating = options?.asCopy === true || source.name === null
+        const doc = creating ? docs.record(home, name) : source
+        const graph = graphRef.current
+        if (creating && (doc === source || doc.saved || docs.queues.has(doc.key))) {
+          showNotice(tr('dialog.exists'))
+          return false
         }
+        if (creating) source.savingAs = true
+        const snapshot = { name, home, json: graphSignature(graph) }
         try {
-          await writeDocument(home, name, graphRef.current)
-          // The canvas has a file now: it is an ordinary workflow from here on.
-          workflowGraphsRef.current.delete(UNNAMED_KEY)
-          setPendingSource(null)
-          setCurrentWorkflow(name)
-          const savedCopy = { name, json: graphSignature(graphRef.current) }
-          if (home === 'local') {
-            workflowGraphsRef.current.set(name, graphRef.current)
-            workflowBaselinesRef.current.set(name, savedCopy.json)
-            loadWorkflows()
-          } else {
-            void loadSourceWorkflows(home)
-          }
-          setBaseline(savedCopy)
-          storeBaseline(savedCopy)
-          showNotice(tr('notice.saved', { name }))
+          await docs.enqueue(doc, async () => {
+            if (doc.removed || (!creating && name !== doc.name)) throw new Error(tr('notice.conflict'))
+            const result = await writeDocument(home, name, graph, creating ? null : doc.revision)
+            doc.revision = result?.revision ?? null
+            doc.saved = { ...snapshot, revision: doc.revision }
+            doc.blocked = false
+            if (creating) {
+              doc.graph = graph
+              if (source.stack) {
+                doc.stack = new Map(source.stack)
+                doc.stackSource = graph.extra?.__dshComfy?.nodes
+                saveStack(doc)
+              }
+            }
+            if (docs.active === source) setSaveIssue('')
+            try { checkpointDraft(doc, doc.graph ?? graph) } catch (error) { if (docs.active === doc) setSaveIssue(error.message) }
+            if (creating && docs.pending === source) {
+              if (graphSignature(source.graph ?? graph) === snapshot.json || docs.active === source) {
+                docs.pending = null
+                try { localStorage.removeItem(draftKey(source)) } catch {}
+                setPendingSource(null)
+              }
+            }
+            if (creating && docs.active === source) activateDocument(doc, source.graph ?? graph)
+            else if (docs.active === doc) {
+              setBaseline(doc.saved)
+              storeBaseline(doc.saved)
+            }
+          })
+          if (options?.auto !== true) showNotice(tr('notice.saved', { name }))
+          if (creating || home !== 'local') refreshLibrary(home)
           return true
         } catch (error) {
+          if (!creating) {
+            doc.blocked = true
+            if (docs.active === doc) setSaveIssue(error.message)
+          }
           showNotice(tr('notice.saveFailed', { message: error.message }))
           return false
+        } finally {
+          if (creating) source.savingAs = false
         }
+      }
+
+      function autosaveWorkflow(name) {
+        if (name === null || activeDoc.home !== 'local' || activeDoc.blocked) return
+        return writeWorkflow(name, { auto: true })
       }
 
       /** Save: overwrite the workflow the canvas came from, or ask for a name the first time. */
@@ -5731,100 +6011,59 @@ const thumbCache = new Map()
         setDialog({ mode: 'saveAs', value: '', error: null })
       }
 
-      /** Rename a saved workflow; the canvas follows when it was showing that one. */
-      async function renameWorkflow(from, to) {
+      async function mutateDocument(home, name, to) {
+        const doc = docs.record(home, name)
+        if (doc.mutating || doc.savingAs) return
+        if (workflowRunState(name, home) === 'running') {
+          showNotice(tr('notice.busyDocument'))
+          return
+        }
+        doc.mutating = true
         try {
-          const response = await fetch('/node-canvas/workflows/' + encodeURIComponent(from) + '/rename', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ to }),
-          })
-          if (response.ok !== true) {
-            const payload = await response.json().catch(() => null)
-            throw new Error(payload?.error ?? 'HTTP ' + response.status)
-          }
-          const remembered = workflowGraphsRef.current.get(from)
-          if (remembered !== undefined) {
-            workflowGraphsRef.current.delete(from)
-            workflowGraphsRef.current.set(to, remembered)
-          }
-          const movedBaseline = workflowBaselinesRef.current.get(from)
-          if (movedBaseline !== undefined) {
-            workflowBaselinesRef.current.delete(from)
-            workflowBaselinesRef.current.set(to, movedBaseline)
-          }
-          if (currentWorkflow === from) {
-            setCurrentWorkflow(to)
-            if (baseline !== null && baseline.name === from) {
-              const next = { name: to, json: baseline.json }
-              setBaseline(next)
-              storeBaseline(next)
+          await docs.enqueue(doc, async () => {
+            if (home !== 'local') throw new Error(tr('notice.homeUnavailable'))
+            const expectedRevision = doc.revision ?? (await readDocument(home, name)).revision
+            const response = await fetch('/node-canvas/wire/workflows/' + encodeURIComponent(name) + (to ? '/rename' : ''), {
+              method: to ? 'POST' : 'DELETE', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ to, expectedRevision }),
+            })
+            const result = await response.json()
+            if (!response.ok) throw new Error(result.error ?? 'HTTP ' + response.status)
+            doc.removed = true
+            try { localStorage.removeItem(draftKey(doc)) } catch {}
+            docs.documents.delete(doc.key)
+            docs.opening += 1
+            if (to) {
+              const next = docs.record(home, to)
+              next.revision = result?.revision ?? (await readDocument(home, to)).revision
+              next.graph = doc.graph
+              if (doc.stack) {
+                next.stack = new Map(doc.stack)
+                next.stackSource = doc.stackSource
+                saveStack(next)
+              }
+              next.history = doc === docs.active ? historyRef.current : doc.history
+              next.saved = doc.saved && { ...doc.saved, name: to, revision: next.revision }
+              if (doc === docs.active) activateDocument(next, graphRef.current)
+            } else if (doc === docs.active) {
+              if (!docs.pending) {
+                docs.pending = { ...docs.record(home, null), graph: graphRef.current, history: historyRef.current }
+                activateDocument(docs.pending, graphRef.current)
+              } else activateDocument(docs.pending, docs.pending.graph)
             }
-          }
+          })
+          refreshLibrary(home)
           setDialog(null)
-          showNotice(tr('notice.renamed', { to }))
-          loadWorkflows()
-          // Renaming the open workflow saves it too: whatever is on the canvas follows the new
-          // name, and a mapped workflow still writes back to the file it came from.
-          if (currentWorkflow === from) await writeWorkflow(to)
+          if (to) showNotice(tr('notice.renamed', { to }))
+          else showNotice(tr('notice.deleted', { name }))
         } catch (error) {
-          setDialog((current) => (current === null ? current : { ...current, error: error.message }))
-        }
-      }
-
-      /** Delete a saved workflow; the canvas becomes a draft when it was showing that one. */
-      async function deleteWorkflow(name) {
-        try {
-          const response = await fetch('/node-canvas/workflows/' + encodeURIComponent(name), { method: 'DELETE' })
-          if (response.ok !== true) throw new Error('HTTP ' + response.status)
-          workflowGraphsRef.current.delete(name)
-          workflowBaselinesRef.current.delete(name)
-          if (currentWorkflow === name) {
-            setCurrentWorkflow(null)
-            setCurrentHome('local')
-            setBaseline(null)
-            clearBaseline()
-          }
-          setDialog(null)
-          loadWorkflows()
-        } catch (error) {
+          setDialog((old) => old === null ? null : { ...old, error: error.message })
           showNotice(tr('notice.saveFailed', { message: error.message }))
-        }
+        } finally { doc.mutating = false }
       }
 
-      /** Rename a document inside a registered source's own library. */
-      async function renameSourceWorkflow(sourceId, from, to) {
-        const source = sourceOfHome(sourceId)
-        if (source === null) return
-        try {
-          await source.renameWorkflow(from, to)
-          if (currentWorkflow === from && currentHome === sourceId) setCurrentWorkflow(to)
-          setDialog(null)
-          showNotice(tr('notice.renamed', { to }))
-          void loadSourceWorkflows(sourceId)
-        } catch (error) {
-          setDialog((current) => (current === null ? current : { ...current, error: error.message }))
-        }
-      }
-
-      /** Delete a document inside a registered source's own library. */
-      async function deleteSourceWorkflow(sourceId, name) {
-        const source = sourceOfHome(sourceId)
-        if (source === null) return
-        try {
-          await source.deleteWorkflow(name)
-          if (currentWorkflow === name && currentHome === sourceId) {
-            setCurrentWorkflow(null)
-            setCurrentHome('local')
-            setBaseline(null)
-            clearBaseline()
-          }
-          setDialog(null)
-          void loadSourceWorkflows(sourceId)
-        } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
-        }
-      }
+      function renameWorkflow(from, to) { return mutateDocument('local', from, to) }
+      function deleteWorkflow(name) { return mutateDocument('local', name, null) }
 
       async function submitWorkflowName(value) {
         if (dialog === null) return
@@ -5834,20 +6073,9 @@ const thumbCache = new Map()
           setDialog({ ...dialog, value, error: problem })
           return
         }
-        if (dialog.mode === 'saveAs') {
-          const mappedOwner = isBackendHome(currentHome) ? backendOfHome(currentHome) : null
-          if (mappedOwner !== null && typeof mappedOwner.listWorkflows === 'function') {
-            let names = []
-            try {
-              names = await mappedOwner.listWorkflows()
-            } catch {
-              names = []
-            }
-            if (Array.isArray(names) && names.includes(name)) {
-              setDialog({ ...dialog, value, error: tr('dialog.exists') })
-              return
-            }
-          } else if (workflows.some((item) => item.name === name)) {
+        if (dialog.mode === 'saveAs' || dialog.mode === 'save') {
+          const names = workflows.map(item => item.name)
+          if (names.some((item) => item.toLowerCase() === name.toLowerCase())) {
             setDialog({ ...dialog, value, error: tr('dialog.exists') })
             return
           }
@@ -5857,34 +6085,24 @@ const thumbCache = new Map()
             setDialog(null)
             return
           }
-          if (typeof dialog.source === 'string' && dialog.source !== '') {
-            if (sourceOfHome(dialog.source) !== null) {
-              await renameSourceWorkflow(dialog.source, dialog.origin, name)
-              return
-            }
-            await renameBackendWorkflow(dialog.source, dialog.origin, name)
-            return
-          }
           await renameWorkflow(dialog.origin, name)
           return
         }
         const asCopy = dialog.mode === 'saveAs'
         // A run that had to ask for a name follows the save it asked for, where the document lives.
         const runAfterSave = dialog.runAfterSave === true
-        const backendRun = isBackendHome(currentHome)
         setDialog(null)
         const saved = await writeWorkflow(name, { asCopy })
         if (saved === true && runAfterSave === true) {
-          if (backendRun === true) void runBackendWorkflow(name)
-          else void runWorkflow(name)
+          void runWorkflow(name, currentHome)
         }
       }
 
       /** `idle` | `running` | `error`, taken from the newest run of that workflow. */
-      function latestRun(name) {
+      function latestRun(name, home = currentHome) {
         let latest = null
         for (const run of runs) {
-          if (run.workflow !== name) continue
+          if (run.workflow !== name || (run.home ?? 'local') !== home) continue
           if (latest === null || run.startedAt > latest.startedAt) latest = run
         }
         return latest
@@ -5892,31 +6110,62 @@ const thumbCache = new Map()
 
       /** The newest run that belongs to this canvas: its temporary run, or its saved workflow. */
       function latestCanvasRun() {
-        let latest = null
-        for (const run of runs) {
-          if (run.workflow !== currentWorkflow) continue
-          if (latest === null || run.startedAt > latest.startedAt) latest = run
-        }
-        return latest
+        return currentWorkflow ? latestRun(currentWorkflow, currentHome) : null
       }
 
-      function workflowRunState(name) {
-        if (remoteRun !== null && remoteRun.label === name) {
-          if (remoteRun.status === 'running') return 'running'
-          if (remoteRun.status === 'error') return 'error'
-        }
-        const latest = latestRun(name)
-        if (latest === null) return 'idle'
-        if (latest.status === 'running') return 'running'
-        if (latest.status === 'error') return 'error'
-        return 'idle'
+      function workflowRunState(name, home = activeSource) {
+        const latest = latestRun(name, home)
+        if (latest?.status === 'running' || latest?.cleaning) return 'running'
+        return latest?.status === 'error' ? 'error' : 'idle'
       }
 
       /**
        * Compile a canvas document into the executor's prompt: one entry per node, links as
        * `[sourceId, outputSlot]`, widgets by name, and the node's own program when it has one.
        */
-      function toPrompt(graph) {
+      function toPrompt(graph, remote = false) {
+        // Resolve modes before compiling either backend. Never guess which side effect to run.
+        const original = new Map(graph.nodes.map((node) => [node.id, node]))
+        const incomingLinks = new Map()
+        const linkKey = (pair) => JSON.stringify(pair)
+        for (const link of graph.links) {
+          const key = linkKey(link.to)
+          const output = original.get(link.from[0])?.outputs.find((p) => p.id === link.from[1])
+          const input = original.get(link.to[0])?.inputs.find((p) => p.id === link.to[1])
+          if (!output || !input || incomingLinks.has(key) || !compatible(output.type, input.type)) {
+            throw new Error(tr('notice.invalidLink', { name: link.id ?? key }))
+          }
+          incomingLinks.set(key, link)
+        }
+        const nodes = graph.nodes.filter((node) => node.mode !== 2 && node.mode !== 4)
+        if (!nodes.length) throw new Error(tr('notice.noActiveNodes'))
+        const links = []
+        for (const target of nodes) {
+          if (new Set(target.inputs.map((p) => p.name)).size !== target.inputs.length) {
+            throw new Error(tr('notice.duplicateInput', { name: target.title || target.type }))
+          }
+          for (const port of target.inputs) {
+            let link = incomingLinks.get(linkKey([target.id, port.id]))
+            if (!link) continue
+            const visited = new Set()
+            let source = original.get(link.from[0])
+            while (source.mode === 4) {
+              const out = source.outputs.find((p) => p.id === link.from[1])
+              const choices = source.inputs.filter((p) => compatible(p.type, out.type) && incomingLinks.has(linkKey([source.id, p.id])))
+              const exact = choices.filter((p) => p.name === out.name)
+              const via = exact.length === 1 ? exact[0] : choices.length === 1 ? choices[0] : null
+              if (!via || visited.has(source.id)) throw new Error(tr('notice.bypassAmbiguous', { name: source.title || source.type }))
+              visited.add(source.id)
+              link = incomingLinks.get(linkKey([source.id, via.id]))
+              source = original.get(link.from[0])
+            }
+            if (source.mode === 2) throw new Error(tr('notice.mutedSource', { name: target.title || target.type }))
+            const output = source.outputs.find((p) => p.id === link.from[1])
+            if (!compatible(output.type, port.type)) throw new Error(tr('notice.invalidLink', { name: target.title || target.type }))
+            links.push({ from: link.from, to: [target.id, port.id] })
+          }
+        }
+        graph = { nodes, links }
         const ids = new Map()
         graph.nodes.forEach((node, index) => ids.set(node.id, String(index + 1)))
         const byId = new Map(graph.nodes.map((node) => [node.id, node]))
@@ -5948,6 +6197,7 @@ const thumbCache = new Map()
             if (slot === undefined) continue
             inputs[port.name] = [ids.get(source.id), slot]
           }
+          const linkInputs = Object.keys(inputs)
           for (const spec of widgetSpecsOf(node)) {
             if (inputs[spec.name] !== undefined) continue
             const value = Array.isArray(node.widgets) ? node.widgets[spec.index] : undefined
@@ -5971,6 +6221,11 @@ const thumbCache = new Map()
             : entry?.def.resource
           prompt[ids.get(node.id)] = {
             class_type: node.type.trim(),
+            inputs,
+            ...(remote ? {} : { linkInputs }),
+          }
+          if (remote) continue
+          Object.assign(prompt[ids.get(node.id)], {
             // Execution identity: the pack this node came from. Two packs may share a type name,
             // and the program belongs to the one the node was dragged out of.
             ...(entry === undefined || entry.pack === undefined || typeof entry.pack.id !== 'string'
@@ -5978,7 +6233,6 @@ const thumbCache = new Map()
               : { pack: entry.pack.id }),
             // The canvas id travels with the prompt, so a live run can say which node it is on.
             canvasId: node.id,
-            inputs,
             // Concurrency is declared once, in the pack; the workflow does not copy it.
             ...(exclusive
               ? {
@@ -5988,151 +6242,10 @@ const thumbCache = new Map()
               : {}),
             // An inline program still wins, for a node that pins its own version.
             ...(programSource === '' ? {} : { program: { source: programSource } }),
-          }
+          })
         }
         return prompt
       }
-
-      /**
-       * Run the canvas, or stop its previous run. A saved canvas *is* the library workflow, so
-       * its run carries that workflow's name and the library row shows the same run; only a
-       * draft canvas runs as the independent temporary workflow.
-       */
-      /** The first ready backend that can list its own workflows. */
-      function workflowBackend() {
-        return backends.find((backend) => isServiceReady(backend.id) === true
-          && typeof backend.listWorkflows === 'function') ?? null
-      }
-
-      const loadBackendWorkflows = React.useCallback(async (sourceId) => {
-        const available = extensionFeatures.backends
-        const backend = available.find((item) => (sourceId === undefined || item.id === sourceId)
-          && serviceStates[item.id]?.status === 'ready'
-          && typeof item.listWorkflows === 'function')
-        if (backend === undefined) {
-          // Only a real backend has a list here; a registered source keeps its own, and an empty
-          // backend slot would shadow it.
-          if (sourceId !== undefined && sourceOfHome(sourceId) === null) {
-            setBackendLists((current) => ({ ...current, [sourceId]: [] }))
-          }
-          return
-        }
-        try {
-          const names = await backend.listWorkflows()
-          setBackendLists((current) => ({ ...current, [backend.id]: Array.isArray(names) ? names : [] }))
-        } catch {
-          setBackendLists((current) => ({ ...current, [backend.id]: [] }))
-        }
-      }, [extensionFeatures.backends, serviceStates])
-
-      /** Import one of the backend's workflows into the canvas, keeping its name for write-back. */
-      async function openBackendWorkflow(name) {
-        const backend = backends.find((item) => item.id === activeSource && isServiceReady(item.id) === true
-          && typeof item.readWorkflow === 'function') ?? workflowBackend()
-        if (backend === null || typeof backend.readWorkflow !== 'function') return
-        try {
-          const text = await backend.readWorkflow(name)
-          // A local workflow with the same name would be overwritten by the first save; in that
-          // case the backend copy opens as a draft instead of silently taking over the name.
-          const clash = workflows.some((item) => item.name === name)
-          importWorkflowText(text, name, clash ? null : { adopt: name, source: backend.id })
-          if (clash === true) showNotice(tr('notice.backendDraft', { name }))
-        } catch (error) {
-          showNotice(tr('notice.runFailed', { message: error.message }))
-        }
-      }
-
-      /**
-       * A backend's shapes live exactly as long as its service: stop it and the cache goes with it,
-       * so a node whose pack was unloaded reads as undefined instead of as something usable.
-       */
-      function dropBackendPacks(backendId) {
-        const mine = (pack) => pack !== null && typeof pack === 'object' && pack.remote === backendId
-        packsCache = packsCache.filter((pack) => mine(pack) !== true)
-        setPacks((current) => current.filter((pack) => mine(pack) !== true))
-        try {
-          const raw = localStorage.getItem(REMOTE_PACK_KEY)
-          if (raw === null) return
-          const parsed = JSON.parse(raw)
-          const kept = (Array.isArray(parsed) ? parsed : []).filter((pack) => mine(pack) !== true)
-          if (kept.length === 0) localStorage.removeItem(REMOTE_PACK_KEY)
-          else localStorage.setItem(REMOTE_PACK_KEY, JSON.stringify(kept))
-        } catch {
-          // A cache we cannot read is a cache we cannot keep; the next start rebuilds it.
-        }
-      }
-
-      /** Ask the active backend for its node shapes and merge them into the library. */
-      async function prepareBackend(backend, options) {
-        if (backend === undefined || typeof backend.prepare !== 'function') return false
-        // Preparing can take a while (a backend may have to boot); say so before waiting.
-        if (options?.quiet !== true) showNotice(tr('notice.backendPreparing', { name: backend.name ?? backend.id }))
-        try {
-          const prepared = await backend.prepare()
-          const list = Array.isArray(prepared)
-            ? prepared
-            : (prepared !== null && typeof prepared === 'object' && Array.isArray(prepared.packs) ? prepared.packs : [prepared])
-          const usable = list.filter((item) => item !== null && typeof item === 'object' && Array.isArray(item.nodes) === true)
-          if (usable.length === 0) return false
-          const remote = usable[0].remote
-          const ids = new Set(usable.map((item) => item.id))
-          setPacks((current) => [
-            ...current.filter((item) => ids.has(item.id) !== true && item.remote !== remote),
-            ...usable,
-          ])
-          try {
-            localStorage.setItem(REMOTE_PACK_KEY, JSON.stringify(usable))
-          } catch {
-            // More shapes than the storage quota simply are not cached.
-          }
-          if (options?.quiet !== true) {
-            const n = usable.reduce((sum, item) => sum + item.nodes.length, 0)
-            showNotice(tr('notice.backendNodes', { name: backend.name ?? backend.id, n }))
-          }
-          return true
-        } catch (error) {
-          showNotice(tr('notice.backendFailed', { name: backend.name ?? backend.id, message: error.message }))
-          return false
-        }
-      }
-
-      const backends = extensionFeatures.backends
-
-      // The controller keeps following a backend run while the panel is gone; it only needs to
-      // know which backends exist.
-      React.useEffect(() => {
-        runController.setBackends(backends)
-      }, [runController, backends])
-
-      // A backend run settling is reported once, by the panel that happens to be mounted.
-      const previousRemoteRunRef = React.useRef(remoteRun)
-      React.useEffect(() => {
-        const previous = previousRemoteRunRef.current
-        previousRemoteRunRef.current = remoteRun
-        if (previous === null || previous.status !== 'running') return
-        if (remoteRun !== null && remoteRun.status === 'running') return
-        if (remoteRun === null) return
-        if (remoteRun.status === 'done') {
-          // The backend wrote new files; drop the cached listings so previews reload.
-          setOutputLists({})
-          showNotice(tr('notice.backendDone', { n: remoteRun.images ?? 0 }))
-        } else {
-          showNotice(tr('notice.runFailed', { message: remoteRun.error ?? remoteRun.status }))
-        }
-      }, [remoteRun])
-
-      // A source can disappear (its extension was removed): the libraries go back to Local.
-      React.useEffect(() => {
-        if (activeSource === 'local') return
-        if (extensionFeatures.backends.some((backend) => backend.id === activeSource)) return
-        if (extensionFeatures.sources.some((source) => source.id === activeSource)) return
-        setActiveSource('local')
-        try {
-          localStorage.setItem(SOURCE_KEY, 'local')
-        } catch {
-          // Forgetting the fallback only costs a stale choice on the next load.
-        }
-      }, [activeSource, extensionFeatures.backends])
 
       /** A label may be given once per language; the one the canvas speaks wins. */
       function settingsText(value) {
@@ -6144,7 +6257,9 @@ const thumbCache = new Map()
         return ''
       }
 
-      const CORE_SECTION = 'core'
+      // A slash cannot occur in a registered extension ID.
+      const CORE_SECTION = '/general'
+      const EXTENSIONS_SECTION = '/extensions'
 
       /** The kernel's own settings: they exist whether or not any extension does. */
       function coreSection() {
@@ -6157,21 +6272,28 @@ const thumbCache = new Map()
         }
       }
 
-      /** The kernel's section first, then the extensions that declared settings fields. */
       function settingsSections() {
-        const own = (Array.isArray(extensions) ? extensions : [])
-          .filter((extension) => Array.isArray(extension.settings) && extension.settings.length > 0)
-        return [coreSection(), ...own]
+        return [coreSection(), { id: EXTENSIONS_SECTION, name: tr('extensions.manage'), tools: true, settings: [] },
+          ...extensions.filter(item => !item.retired)]
       }
 
       function settingsSection(id) {
         return settingsSections().find((item) => item.id === id) ?? null
       }
 
-      function openSettings() {
-        const first = settingsSections()[0] ?? null
+      function selectSettings(id) {
+        setSettingsDraft({})
+        setSettingsFieldErrors({})
+        setSettingsBusy(false)
         setSettingsError(null)
-        setSettingsDialog({ id: first === null ? null : first.id })
+        setSettingsDialog({ id })
+      }
+
+      function openSettings(id = CORE_SECTION) {
+        setExtensionHover(null)
+        setExtensionMenu(false)
+        selectSettings(id)
+        loadExtensions()
       }
 
       function closeSettings() {
@@ -6181,15 +6303,16 @@ const thumbCache = new Map()
         setSettingsError(null)
       }
 
-      /** Fill the form from the extension's settings.json, falling back to declared defaults. */
+      // Updating extension status must not reset edited fields on the current page.
+      const settingsSectionItem = settingsDialog && settingsSection(settingsDialog.id)
+      const fieldOwner = settingsSectionItem?.present !== false && settingsSectionItem?.settings?.length ? settingsSectionItem.id : null
       React.useEffect(() => {
-        if (settingsDialog === null) return undefined
-        const section = settingsSection(settingsDialog.id)
-        if (section === null || section.core === true) return undefined
+        if (!fieldOwner) return undefined
+        const section = settingsSectionItem
         let cancelled = false
         setSettingsBusy(true)
         fetch('/node-canvas/extensions/settings?id=' + encodeURIComponent(section.id), { cache: 'no-store' })
-          .then((response) => (response.ok === true ? response.json() : null))
+          .then(response => { if (!response.ok) throw new Error('HTTP ' + response.status); return response.json() })
           .then((payload) => {
             if (cancelled) return
             const stored = payload !== null && payload.values !== null && typeof payload.values === 'object' ? payload.values : {}
@@ -6213,7 +6336,7 @@ const thumbCache = new Map()
         return () => {
           cancelled = true
         }
-      }, [settingsDialog, extensions])
+      }, [fieldOwner])
 
       /** One field against the rules its manifest declared; null when it passes. */
       async function validateSettingsField(field, value) {
@@ -6350,7 +6473,7 @@ const thumbCache = new Map()
       async function saveSettings() {
         if (settingsDialog === null) return
         const section = settingsSection(settingsDialog.id)
-        if (section === null) return
+        if (!fieldOwner || settingsBusy || extensionBusy) return
         const values = {}
         for (const field of section.settings) {
           const raw = settingsDraft[field.key]
@@ -6394,359 +6517,42 @@ const thumbCache = new Map()
         }
       }
 
-      /** The visible state of one backend service. */
-      function serviceStateOf(backendId) {
-        const state = serviceStates[backendId]
-        return state === undefined ? 'idle' : state.status
-      }
-
-      function isServiceReady(backendId) {
-        // A source an extension registers needs no service: it is resident from the moment it is
-        // installed, like any other library, and its documents are simply there.
-        if (sourceOfHome(backendId) !== null) return true
-        return serviceStateOf(backendId) === 'ready'
-      }
-
-      /** Start or stop one backend service; the canvas' own executor is never affected. */
-      async function toggleBackendService(backend) {
-        const status = serviceStateOf(backend.id)
-        if (status === 'starting' || status === 'ready') {
-          try {
-            const result = typeof backend.deactivate === 'function' ? await backend.deactivate() : null
-            const stopped = result === null || result.stopped !== false
-            if (stopped !== true) {
-              // Put the icon back where reality is instead of pretending it stopped.
-              let stillRunning = false
-              try {
-                stillRunning = typeof backend.probe === 'function' && (await backend.probe()) === true
-              } catch {
-                stillRunning = false
-              }
-              setServiceStates((current) => ({
-                ...current,
-                [backend.id]: stillRunning
-                  ? { status: 'ready', startedAt: current[backend.id]?.startedAt ?? Date.now() }
-                  : { status: 'idle', startedAt: 0 },
-              }))
-              showNotice(tr('notice.backendStopFailed', { name: backend.name ?? backend.id }))
-              return
-            }
-            setServiceStates((current) => ({ ...current, [backend.id]: { status: 'idle', startedAt: 0 } }))
-            // The shapes go with the service: they are rebuilt when it starts again, and until then
-            // a node whose pack was unloaded reads as undefined rather than as usable.
-            dropBackendPacks(backend.id)
-            setBackendLists((current) => ({ ...current, [backend.id]: [] }))
-            showNotice(tr('notice.backendStopped', { name: backend.name ?? backend.id }))
-          } catch (error) {
-            setServiceStates((current) => ({ ...current, [backend.id]: { status: 'ready', startedAt: current[backend.id]?.startedAt ?? Date.now() } }))
-            showNotice(tr('notice.backendFailed', { name: backend.name ?? backend.id, message: error.message }))
-          }
-          return
-        }
-        setServiceStates((current) => ({ ...current, [backend.id]: { status: 'starting', startedAt: Date.now() } }))
-        // prepare() reports its own failure; a service that did not start must not look ready.
-        const ready = await prepareBackend(backend)
-        setServiceStates((current) => ({
-          ...current,
-          [backend.id]: ready === true
-            ? { status: 'ready', startedAt: current[backend.id]?.startedAt ?? Date.now() }
-            : { status: 'idle', startedAt: 0 },
-        }))
-      }
-
-      // One timer for the whole menu: it only runs while some service is booting.
-      React.useEffect(() => {
-        for (const backend of extensionFeatures.backends) {
-          if (Object.prototype.hasOwnProperty.call(serviceStates, backend.id) === false) continue
-          if (serviceStates[backend.id]?.status !== 'ready') continue
-          void loadBackendWorkflows(backend.id)
-        }
-      }, [loadBackendWorkflows, extensionFeatures.backends, serviceStates])
-
-
-      // The controller adopts and follows services; the panel only notices when one becomes
-      // ready (load its shapes) or gives up (say why).
-      const previousServicesRef = React.useRef(services)
-      React.useEffect(() => {
-        const previous = previousServicesRef.current
-        previousServicesRef.current = services
-        for (const backend of extensionFeatures.backends) {
-          const before = previous[backend.id]?.status
-          const now = services[backend.id]?.status
-          if (before === now) continue
-          if (now === 'ready') {
-            const loaded = packs.some((pack) => pack.remote === backend.id)
-            if (loaded !== true) void prepareBackend(backend, { quiet: true })
-            void loadBackendWorkflows(backend.id)
-            continue
-          }
-          const message = services[backend.id]?.error
-          if (before === 'starting' && now === 'idle' && typeof message === 'string' && message !== '') {
-            showNotice(tr('notice.backendFailed', { name: backend.name ?? backend.id, message }))
-          }
-        }
-      }, [services, extensionFeatures.backends, loadBackendWorkflows, packs])
-
-      const booting = Object.values(serviceStates).some((state) => state.status === 'starting')
-      React.useEffect(() => {
-        if (booting !== true) return undefined
-        const timer = setInterval(() => setServiceClock((value) => value + 1), 1000)
-        return () => clearInterval(timer)
-      }, [booting])
-
-      /** The backend a node's origin names, taken from the pack that signed it. */
-      function backendOfOrigin(origin) {
-        const packId = packIdOfOrigin(origin)
-        if (packId === '') return null
-        const pack = packs.find((item) => item.id === packId
-          && typeof item.remote === 'string' && item.remote !== '')
-        if (pack === undefined) return null
-        return backends.find((backend) => backend.id === pack.remote) ?? null
-      }
-
-      /**
-       * What a node's header says about its source: the local library by name, or the backend that
-       * signed it. The pack id is left out on purpose — it repeats what the type already tells.
-       */
       function sourceLabelOf(node) {
-        const kind = originKind(node.origin)
-        if (kind === 'local') return tr('node.sourceLocal')
-        if (kind === 'remote') {
-          const backend = backendOfOrigin(node.origin)
-          return backend === null ? tr('node.sourceRemote') : (backend.name ?? backend.id)
-        }
-        return ''
+        return definitionFor(node)?.pack.sources?.join(' · ') || ''
       }
 
-      /**
-       * Whether a source offers "new workflow". The local library always does; a backend says so by
-       * declaring the hook, and only while its files can actually be written.
-       */
-      function canStartWorkflow(sourceId) {
-        if (sourceId === 'local') return true
-        // A registered source keeps canvas documents of its own: a new one needs no service.
-        if (sourceOfHome(sourceId) !== null) return true
-        if (isServiceReady(sourceId) !== true) return false
-        const backend = backends.find((item) => item.id === sourceId)
-        return backend !== undefined && typeof backend.newWorkflow === 'function'
-      }
-
-      /** The backend that owns a remote workflow, taken from what its nodes say. */
-      function remoteOwnerOf(graph) {
-        for (const node of graph.nodes) {
-          const owner = backendOfOrigin(node.origin)
-          if (owner !== null) return owner
-        }
-        return null
-      }
-
-      /** Hand the compiled prompt to the run controller, which follows it in the background. */
-      async function runOnBackend(backend, graph, label) {
-        let prompt
+      async function runWorkflow(name, home = 'local') {
+        const doc = docs.record(home, name)
+        if (docs.running.has(doc.key) || doc.mutating) return
+        docs.running.add(doc.key)
         try {
-          prompt = toPrompt(graph)
-        } catch (error) {
-          showNotice(error.message)
-          return
-        }
-        try {
-          await runController.startRemoteRun(backend, prompt, label)
-        } catch (error) {
-          showNotice(tr('notice.runFailed', { message: error.message }))
-        }
-      }
-
-      async function runCanvas() {
-        const graph = graphRef.current
-        if (graph.nodes.length === 0) return
-        const label = currentWorkflow
-        if (label === null) return
-        const previous = latestRun(label)
-        if (previous !== null && previous.status === 'running') {
-          try {
-            await fetch('/node-canvas/run/' + previous.id + '/cancel', { method: 'POST' })
-          } catch {
-            // The run may have finished between the poll and the click.
-          }
-          loadRuns()
-          return
-        }
-        const kind = canvasKind(graph)
-        if (kind === 'mixed') {
-          showNotice(tr('notice.mixedWorkflow'))
-          return
-        }
-        if (kind === 'remote') {
-          const owner = remoteOwnerOf(graph)
-          if (owner === null) {
-            showNotice(tr('notice.mixedWorkflow'))
+          const previous = latestRun(name, home)
+          if (previous?.cleaning || previous?.cancelling) throw new Error(tr('notice.busyDocument'))
+          if (previous?.status === 'running') {
+            const response = await fetch('/node-canvas/run/' + previous.id + '/cancel', { method: 'POST' })
+            if (!response.ok || !(await response.json()).cancelled) throw new Error(tr('notice.busyDocument'))
+            await runController.refreshRuns()
             return
           }
-          if (isServiceReady(owner.id) !== true) {
-            showNotice(tr('notice.backendNeeded', { name: owner.name ?? owner.id }))
-            return
+          if (doc.blocked || (!doc.graph && readDraft(doc))) throw new Error(tr('notice.saveFirst'))
+          if (doc === docs.active && graphSignature(graphRef.current) !== doc.saved?.json) {
+            if (!await writeWorkflow(name)) return
           }
-          await runOnBackend(owner, graph, label)
-          return
-        }
-        let prompt
-        try {
-          prompt = toPrompt(graph)
-        } catch (error) {
-          showNotice(error.message)
-          return
-        }
-        try {
+          await docs.queues.get(doc.key)
+          if (doc.removed || doc.blocked && doc.saved?.json !== graphSignature(doc.graph)) throw new Error(tr('notice.conflict'))
+          if (doc.graph && doc.saved?.json !== graphSignature(doc.graph)) throw new Error(tr('notice.saveFirst'))
+          const file = await readDocument(home, name)
+          if (doc.graph && doc.revision && doc.revision !== file.revision) throw new Error(tr('notice.conflict'))
           const response = await fetch('/node-canvas/run', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ prompt, workflow: label }),
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ workflow: name, home, revision: file.revision }),
           })
           const payload = await response.json()
           if (payload.ok !== true) throw new Error(payload.error ?? 'HTTP ' + response.status)
-          loadRuns()
+          await runController.refreshRuns()
         } catch (error) {
           showNotice(tr('notice.runFailed', { message: error.message }))
-        }
-      }
-
-      /** Start the workflow, or stop it when it is already running. */
-      async function runWorkflow(name, home) {
-        const from = home === undefined ? 'local' : home
-        const latest = latestRun(name)
-        if (latest !== null && latest.status === 'running') {
-          try {
-            await fetch('/node-canvas/run/' + latest.id + '/cancel', { method: 'POST' })
-          } catch {
-            // The run may have finished between the poll and the click.
-          }
-          loadRuns()
-          return
-        }
-        // The library runs what is on disk; unsaved canvas edits go through the temporary run.
-        let graph
-        try {
-          const document = await readDocument(from, name)
-          graph = normalizeGraph(document.graph !== null && typeof document.graph === 'object'
-            ? document.graph
-            : {})
-        } catch (error) {
-          showNotice(tr('notice.runFailed', { message: error.message }))
-          return
-        }
-        // A sandbox source only runs what has been localized: the reading decides, not the library.
-        const homeSource = sourceOfHome(from)
-        if (homeSource !== null && homeSource.runRequires === 'local' && canvasKind(graph) !== 'local') {
-          setDialog({ mode: 'cannotRun', value: name, error: null })
-          return
-        }
-        let prompt
-        try {
-          prompt = toPrompt(graph)
-        } catch (error) {
-          showNotice(error.message)
-          return
-        }
-        try {
-          const response = await fetch('/node-canvas/run', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ prompt, workflow: name }),
-          })
-          const payload = await response.json()
-          if (payload.ok !== true) throw new Error(payload.error ?? 'HTTP ' + response.status)
-          lastRunNameRef.current = name
-          loadRuns()
-        } catch (error) {
-          showNotice(tr('notice.runFailed', { message: error.message }))
-        }
-      }
-
-      /** The backend this source's workflows belong to, if it can do the work. */
-      function sourceBackendFor(action) {
-        return backends.find((item) => item.id === activeSource
-          && isServiceReady(item.id) === true
-          && typeof item[action] === 'function')
-          ?? backends.find((item) => isServiceReady(item.id) === true && typeof item[action] === 'function')
-          ?? null
-      }
-
-      /** Run one of the source's workflows; the row button turns into its stop button. */
-      async function runBackendWorkflow(name) {
-        const backend = sourceBackendFor('readWorkflow')
-        if (backend === null) {
-          showNotice(tr('notice.backendNeeded', { name: activeSource }))
-          return
-        }
-        if (remoteRun !== null && remoteRun.status === 'running' && remoteRun.label === name) {
-          await runController.cancelRemoteRun()
-          return
-        }
-        let graph
-        try {
-          graph = graphFromText(await backend.readWorkflow(name), name)
-        } catch (error) {
-          showNotice(tr('notice.runFailed', { message: error.message }))
-          return
-        }
-        if (graph.nodes.length === 0) return
-        await runOnBackend(backend, graph, name)
-      }
-
-      /** Rename a workflow in the selected source (the file the source owns). */
-      async function renameBackendWorkflow(sourceId, from, to) {
-        const backend = sourceBackendFor('renameWorkflow')
-        if (backend === null) return
-        try {
-          await backend.renameWorkflow(from, to)
-          // A workflow the canvas is showing follows its file.
-          if (currentWorkflow === from) {
-            const graph = graphRef.current
-            const extra = graph.extra !== null && typeof graph.extra === 'object'
-              ? { ...graph.extra, comfyuiSource: to }
-              : { comfyuiSource: to }
-            const nextGraph = { ...graph, extra }
-            updateGraph({ extra })
-            setCurrentWorkflow(to)
-            const saved = { name: to, json: graphSignature(nextGraph) }
-            workflowBaselinesRef.current.delete(from)
-            workflowBaselinesRef.current.set(to, saved.json)
-            workflowGraphsRef.current.delete(from)
-            setBaseline(saved)
-            storeBaseline(saved)
-          }
-          setDialog(null)
-          showNotice(tr('notice.renamed', { to }))
-          void loadBackendWorkflows(sourceId)
-        } catch (error) {
-          setDialog((current) => (current === null ? current : { ...current, error: error.message }))
-        }
-      }
-
-      /** Delete a workflow in the selected source; the canvas becomes a draft when it showed it. */
-      async function deleteBackendWorkflow(sourceId, name) {
-        const backend = sourceBackendFor('deleteWorkflow')
-        if (backend === null) return
-        try {
-          await backend.deleteWorkflow(name)
-          workflowGraphsRef.current.delete(name)
-          workflowBaselinesRef.current.delete(name)
-          if (currentWorkflow === name) {
-            setCurrentWorkflow(null)
-            setBaseline(null)
-            clearBaseline()
-            const graph = graphRef.current
-            if (graph.extra !== null && typeof graph.extra === 'object' && graph.extra.comfyuiSource !== undefined) {
-              const extra = { ...graph.extra }
-              delete extra.comfyuiSource
-              updateGraph({ extra })
-            }
-          }
-          setDialog(null)
-          void loadBackendWorkflows(sourceId)
-        } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
-        }
+        } finally { docs.running.delete(doc.key) }
       }
 
       function cancelRunHide() {
@@ -6765,48 +6571,6 @@ const thumbCache = new Map()
       }
 
       /** A name that is free in a library: the same one, or the first numbered copy of it. */
-      function freeName(name, taken) {
-        if (taken(name) !== true) return name
-        for (let index = 2; index < 100; index += 1) {
-          const candidate = name + ' (' + index + ')'
-          if (taken(candidate) !== true) return candidate
-        }
-        return name + ' (' + Date.now() + ')'
-      }
-
-      /** The first backend a document's nodes come from that is not running, if any. */
-      function offlineBackendOf(graph) {
-        for (const node of Array.isArray(graph?.nodes) ? graph.nodes : []) {
-          if (originKind(node.origin) !== 'remote') continue
-          const pack = packs.find((item) => item.id === packIdOfOrigin(node.origin))
-          if (pack === undefined) continue
-          const owner = backends.find((item) => item.id === pack.remote)
-          if (owner !== undefined && isServiceReady(owner.id) !== true) return owner
-        }
-        return null
-      }
-
-      /** A home as stored: anything unreadable is a local document, which is what v3 files are. */
-      function homeOf(value) {
-        return typeof value === 'string' && value !== '' ? value : 'local'
-      }
-
-      /** The registered source a home names, if it is one. */
-      function sourceOfHome(home) {
-        return extensionFeatures.sources.find((item) => item.id === home) ?? null
-      }
-
-      /** Whether a factual home is another source's own list rather than a library of ours. */
-      function isBackendHome(home) {
-        return home !== 'local' && sourceOfHome(home) === null
-      }
-
-      /** Whether the document on the canvas may hold nodes from more than one source. */
-      function documentAllowsMixed() {
-        const source = sourceOfHome(currentHome)
-        return source !== null && source.allowsMixed === true
-      }
-
       /** Whether any loaded pack declares this type; a document using a type none do has holes. */
       function typeKnown(type) {
         for (const types of libraries.values()) {
@@ -6815,198 +6579,71 @@ const thumbCache = new Map()
         return false
       }
 
-      /**
-       * How a stored document reads: its nodes' origins decide local / remote / mixed, and a type
-       * no loaded pack declares reads as missing rather than pretending the document is ready.
-       */
       function readingOf(item) {
-        const kind = kindOfCounts(item.counts)
-        if (kind === null) return 'unknown'
-        if (Array.isArray(item.types) && item.types.some((type) => typeKnown(type) === false)) return 'missing'
-        return kind
+        return Array.isArray(item.types) && item.types.some(type => !typeKnown(type)) ? 'missing' : 'local'
       }
 
       /** Read one stored document, wherever its library keeps it. */
       async function readDocument(home, name) {
-        const source = sourceOfHome(home)
-        if (source !== null) {
-          const document = await source.readWorkflow(name)
-          if (document === null || typeof document !== 'object') throw new Error('HTTP 404')
-          return document
-        }
-        const response = await fetch('/node-canvas/workflows/' + encodeURIComponent(name), { cache: 'no-store' })
-        if (response.ok !== true) throw new Error('HTTP ' + response.status)
+        if (home !== 'local') throw new Error(tr('notice.homeUnavailable'))
+        const response = await fetch('/node-canvas/wire/workflows/' + encodeURIComponent(name), { cache: 'no-store' })
+        if (!response.ok) throw new Error('HTTP ' + response.status)
         return await response.json()
       }
 
-      /** Write the canvas into the library its home names. */
-      async function writeDocument(home, name, graph) {
-        const source = sourceOfHome(home)
-        if (source !== null) {
-          await source.writeWorkflow(name, documentOf(name, graph, home))
-          return
-        }
-        const response = await fetch('/node-canvas/workflows/' + encodeURIComponent(name), {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ graph: serializeGraph(graph), home }),
+      async function writeDocument(home, name, graph, expectedRevision) {
+        if (home !== 'local') throw new Error(tr('notice.homeUnavailable'))
+        const response = await fetch('/node-canvas/wire/workflows/' + encodeURIComponent(name), {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ graph: serializeGraph(graph), home, expectedRevision }),
         })
-        if (response.ok !== true) throw new Error('HTTP ' + response.status)
+        const result = await response.json()
+        if (!response.ok) throw new Error(response.status === 409 ? tr('notice.conflict') : result.error ?? 'HTTP ' + response.status)
+        return result
       }
 
       /** Load a registered source's library; a source that fails answers with none. */
-      const loadSourceWorkflows = React.useCallback(async (sourceId) => {
-        const source = extensionFeatures.sources.find((item) => item.id === sourceId)
-        if (source === undefined) return
-        try {
-          const items = await source.listWorkflows()
-          setSourceLists((current) => ({ ...current, [sourceId]: Array.isArray(items) ? items : [] }))
-        } catch {
-          setSourceLists((current) => ({ ...current, [sourceId]: [] }))
-        }
-      }, [extensionFeatures.sources])
-
-      React.useEffect(() => {
-        if (sourceOfHome(activeSource) === null) return
-        void loadSourceWorkflows(activeSource)
-      }, [activeSource, loadSourceWorkflows])
-
-      /** The backend a factual home names, when that backend is registered. */
-      function backendOfHome(home) {
-        return backends.find((backend) => backend.id === home) ?? null
-      }
-
       /** A document with nothing in it, and nothing about it carried over from the last one. */
       function emptyDocument() {
         return { nodes: [], links: [], groups: [], extra: {}, config: {} }
       }
 
-      /** Keep the workflow being left behind, so switching back does not reload it. */
-      function rememberCurrent() {
-        if (currentWorkflow !== null) workflowGraphsRef.current.set(currentWorkflow, graphRef.current)
+      function beginDraft(home, graph) {
+        if (docs.pending?.graph?.nodes.length || docs.pending?.savingAs) {
+          showNotice(tr('notice.pendingExists'))
+          return false
+        }
+        const doc = { ...docs.record(home, null), graph, history: null, saved: null }
+        docs.pending = doc
+        activateDocument(doc, graph)
+        focusGraph(graph)
+        return true
       }
 
-      /**
-       * Start a workflow that has no file. The source says what a new one of theirs starts as, so a
-       * backend's new workflow is as much its own shape as a local one. Either way it sits in the
-       * library as a temporary row: no autosave, no run, and nothing on disk until it is named.
-       */
-      async function startPendingWorkflow() {
+      function startPendingWorkflow() {
         setNewWorkflowAsk(false)
-        const source = activeSource
-        let document = emptyDocument()
-        if (source !== 'local' && sourceOfHome(source) === null) {
-          const backend = backends.find((item) => item.id === source)
-          if (backend === undefined || typeof backend.newWorkflow !== 'function') return
-          let started
-          try {
-            started = await backend.newWorkflow()
-          } catch (error) {
-            showNotice(tr('notice.runFailed', { message: error.message }))
-            return
-          }
-          if (started === null || started === undefined) return
-          document = started.graph ?? started
-        }
-        if (graphRef.current.nodes.length > 0) rememberCurrent()
-        pushHistory()
-        updateGraph({ ...emptyDocument(), ...document })
-        select(new Set())
-        setEditing(null)
-        setProps(null)
-        setCurrentWorkflow(null)
-        setCurrentHome(source)
-        setBaseline(null)
-        clearBaseline()
-        workflowGraphsRef.current.set(UNNAMED_KEY, graphRef.current)
-        setPendingSource(source)
-        focusGraph(graphRef.current)
+        if (docs.active !== activeDoc || !beginDraft('local', emptyDocument())) return
         showNotice(tr('notice.newWorkflow'))
       }
 
-      /**
-       * Move a sandbox document into the local library. Nothing is reassigned: a new document is
-       * written there and the sandbox copy is deleted, which is what "moving" means for a fact.
-       */
-      async function transferOutOfMixed(name) {
-        const source = sourceOfHome('mixed')
-        if (source === null) return
-        try {
-          const document = await source.readWorkflow(name)
-          if (document === null) throw new Error('HTTP 404')
-          const graph = normalizeGraph(document.graph === undefined ? {} : document.graph)
-          const target = freeName(name, (candidate) => workflows.some((item) => item.name === candidate))
-          const response = await fetch('/node-canvas/workflows/' + encodeURIComponent(target), {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ graph: serializeGraph(graph), home: 'local' }),
-          })
-          if (response.ok !== true) throw new Error('HTTP ' + response.status)
-          await source.deleteWorkflow(name)
-          if (currentWorkflow === name && currentHome === 'mixed') {
-            setCurrentWorkflow(target)
-            setCurrentHome('local')
-            const saved = { name: target, json: graphSignature(graphRef.current) }
-            setBaseline(saved)
-            storeBaseline(saved)
-          }
-          loadWorkflows()
-          void loadSourceWorkflows('mixed')
-          showNotice(tr('notice.transferred', { to: target }))
-        } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
-        }
-      }
 
-      /** Copy a document into the sandbox; the library it came from keeps its own copy. */
-      async function transferToMixed(name, from) {
-        const source = sourceOfHome('mixed')
-        if (source === null) return
-        try {
-          const document = await readDocument(from, name)
-          const graph = normalizeGraph(document.graph === undefined ? {} : document.graph)
-          const existing = (sourceLists.mixed === undefined ? [] : sourceLists.mixed).map((item) => item.name)
-          const target = freeName(name, (candidate) => existing.includes(candidate))
-          await source.writeWorkflow(target, documentOf(target, graph, 'mixed'))
-          if (currentWorkflow === name && currentHome === from) {
-            setCurrentWorkflow(target)
-            setCurrentHome('mixed')
-          }
-          void loadSourceWorkflows('mixed')
-          showNotice(tr('notice.transferred', { to: target }))
-        } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
-        }
-      }
-
-      /** Show the unnamed workflow again; its content only exists in memory. */
       function openPendingWorkflow() {
-        rememberCurrent()
-        const remembered = workflowGraphsRef.current.get(UNNAMED_KEY)
-        pushHistory()
-        updateGraph(remembered ?? emptyDocument())
-        select(new Set())
-        setEditing(null)
-        setProps(null)
-        setCurrentWorkflow(null)
-        setCurrentHome('local')
-        setBaseline(null)
-        clearBaseline()
+        if (!docs.pending || docs.pending === docs.active) return
+        activateDocument(docs.pending, docs.pending.graph)
         focusGraph(graphRef.current)
       }
 
-      /** Throw the unnamed workflow away, with whatever it holds. */
       function discardPendingWorkflow() {
-        workflowGraphsRef.current.delete(UNNAMED_KEY)
+        const pending = docs.pending
+        if (!pending || pending.savingAs) return
+        docs.pending = null
+        try { localStorage.removeItem(draftKey(pending)) } catch {}
         setPendingSource(null)
-        if (currentWorkflow !== null) return
-        pushHistory()
-        updateGraph(emptyDocument())
-        select(new Set())
-        setEditing(null)
-        setProps(null)
-        setBaseline(null)
-        clearBaseline()
+        if (docs.active === pending) {
+          docs.documents.delete(pending.key)
+          activateDocument(docs.record('local', null), emptyDocument())
+          if (localStorage.getItem(STORE_KEY) === draftKey(pending)) clearDraft()
+        }
       }
 
       /**
@@ -7014,6 +6651,8 @@ const thumbCache = new Map()
        * follows that save, so the click still means what it said.
        */
       function askToSavePending() {
+        if (!docs.pending) return
+        if (docs.active !== docs.pending) openPendingWorkflow()
         if (graphRef.current.nodes.length === 0) {
           showNotice(tr('notice.emptyWorkflow'))
           return
@@ -7027,196 +6666,81 @@ const thumbCache = new Map()
         })
       }
 
-      /** Open a saved workflow; the current canvas stays reachable through undo. */
       async function openWorkflow(name, home) {
-        const from = home === undefined ? 'local' : home
-        // Keep whatever the canvas is holding for the workflow being left behind.
-        if (currentWorkflow !== null && currentWorkflow !== name) {
-          workflowGraphsRef.current.set(currentWorkflow, graphRef.current)
-        }
-        // Only the local library keeps an in-memory copy: a registered source is asked directly, so
-        // two libraries holding a document of the same name can never open the wrong one.
-        const remembered = from === 'local' ? workflowGraphsRef.current.get(name) : undefined
-        if (remembered !== undefined) {
-          pushHistory()
-          updateGraph(remembered)
-          // A workflow opens in the middle of the window, at its own scale.
-          focusGraph(remembered)
-          select(new Set())
-          setCurrentWorkflow(name)
-          // Going back to an edited workflow keeps it a draft; the baseline is whatever was saved.
-          const savedJson = workflowBaselinesRef.current.get(name)
-          if (typeof savedJson === 'string') {
-            const saved = { name, json: savedJson }
-            setBaseline(saved)
-            storeBaseline(saved)
-          } else {
-            setBaseline(null)
-          }
-          return
-        }
+        const from = home ?? 'local'
+        const doc = docs.record(from, name)
+        if (doc.mutating) return
+        const token = ++docs.opening
         try {
-          const document = await readDocument(from, name)
-          const next = normalizeGraph(document.graph !== null && typeof document.graph === 'object'
-            ? document.graph
-            : {})
-          setCurrentHome(homeOf(document.home === undefined ? from : document.home))
-          pushHistory()
-          updateGraph(next)
-          // A workflow opens in the middle of the window, at its own scale.
-          focusGraph(next)
-          const offline = offlineBackendOf(next)
-          if (offline !== null) showNotice(tr('notice.sourceOfflineNodes', { name: offline.name ?? offline.id }))
-          select(new Set())
-          setCurrentWorkflow(name)
-          const saved = { name, json: graphSignature(next) }
-          workflowBaselinesRef.current.set(name, saved.json)
-          setBaseline(saved)
-          storeBaseline(saved)
-          showNotice(tr('notice.loaded', { name }))
-          // The library stays open: switching workflows is a browsing action, not a dismissal.
+          if (doc === docs.active) return
+          const recover = !doc.graph && readDraft(doc)
+          if (recover) {
+            doc.graph = recover.graph
+            doc.revision = recover.revision ?? null
+            doc.blocked = true
+            showNotice(tr('notice.draftRestored'))
+          }
+          const dirty = doc.graph && doc.saved?.json !== graphSignature(doc.graph)
+          if (!dirty && !docs.queues.has(doc.key)) {
+            const file = await readDocument(from, name)
+            if (token !== docs.opening || doc.removed) return
+            const next = file.hydrated ? file.graph : normalizeGraph(file.graph)
+            if (doc.revision !== file.revision) doc.history = null
+            doc.graph = next
+            doc.revision = file.revision
+            doc.saved = { name, home: from, revision: file.revision, json: graphSignature(next) }
+            doc.blocked = false
+          }
+          if (!doc.graph) throw new Error(tr('notice.busyDocument'))
+          activateDocument(doc, doc.graph)
+          focusGraph(doc.graph)
         } catch (error) {
-          showNotice(tr('notice.saveFailed', { message: error.message }))
+          showNotice(tr('notice.openFailed', { message: error.message }))
         }
       }
 
-      /**
-       * Turn extension output into a canvas document; the native shape always works. Only a
-       * document an adapter recognised is bound to the file that produced it: a native file keeps
-       * the accounts its own nodes carry.
-       */
-      /**
-       * Read a workflow file. When `onlyAdapterId` is given, only that source's own format is
-       * tried: a format an extension brought is not allowed to swallow another library's file.
-       * The canvas' own document format stays readable everywhere, since it belongs to no source.
-       */
-      function graphFromText(text, sourceName, onlyAdapterId) {
-        const parsed = JSON.parse(text)
-        let imported = null
-        for (const adapter of adapters) {
-          if (typeof adapter.parse !== 'function') continue
-          if (onlyAdapterId !== undefined && adapter.id !== onlyAdapterId) continue
-          try {
-            imported = adapter.parse(parsed, adapterContext())
-          } catch {
-            imported = null
-          }
-          if (imported !== null && imported !== undefined) break
-        }
-        const isOwnDocument = parsed !== null && typeof parsed === 'object'
-          && (parsed.format === 'node-canvas-workflow'
-            || (parsed.graph !== null && typeof parsed.graph === 'object'))
-        const native = parsed !== null && typeof parsed === 'object'
-          && (onlyAdapterId === undefined || isOwnDocument)
-          ? (parsed.graph !== null && typeof parsed.graph === 'object' ? parsed.graph : parsed)
-          : null
-        const graph = imported ?? native ?? {}
-        // The binding is made before the nodes are stamped: a mapped document stamps the backend's
-        // library, not the local one that happens to declare the same type.
-        if (imported !== null && imported !== undefined
-          && typeof sourceName === 'string' && sourceName !== '') {
-          const extra = graph.extra !== null && typeof graph.extra === 'object'
-            && Array.isArray(graph.extra) !== true
-            ? { ...graph.extra, comfyuiSource: sourceName }
-            : { comfyuiSource: sourceName }
-          return normalizeGraph({ ...graph, extra })
-        }
-        return normalizeGraph(graph)
-      }
-
-      function importWorkflowText(text, sourceName, options) {
-        let next
-        try {
-          // The source name binds an adapter's document to its backend; it is not a canvas name.
-          next = graphFromText(text, sourceName)
-        } catch {
-          showNotice(tr('notice.badFile'))
-          return
-        }
-        if (next.nodes.length === 0 && next.links.length === 0) {
-          showNotice(tr('notice.badFile'))
-          return
-        }
-        const adopt = typeof options?.adopt === 'string' && options.adopt !== '' ? options.adopt : null
-        if (adopt === null) {
-          openImportedGraph(next, options?.source)
-          return
-        }
-        pushHistory()
-        updateGraph(next)
-        select(new Set())
-        setEditing(null)
-        setProps(null)
-        // Opened from a backend's own list: that file is the saved copy of what is on screen.
-        const saved = { name: adopt, json: graphSignature(next) }
-        setCurrentHome(homeOf(options?.source))
-        setCurrentWorkflow(adopt)
-        workflowGraphsRef.current.set(adopt, next)
-        workflowBaselinesRef.current.set(adopt, saved.json)
-        setBaseline(saved)
-        storeBaseline(saved)
-        showNotice(tr('notice.imported', { n: next.nodes.length }))
-        focusGraph(next)
-      }
-
-      /**
-       * An imported graph becomes an unnamed document of the library that imported it: naming and
-       * saving it later writes the document there, which is the home the import gave it.
-       */
       function openImportedGraph(graph, sourceId) {
-        if (graphRef.current.nodes.length > 0) rememberCurrent()
-        pushHistory()
-        updateGraph(graph)
-        select(new Set())
-        setEditing(null)
-        setProps(null)
-        const home = homeOf(sourceId)
-        setCurrentWorkflow(null)
-        setCurrentHome(home)
-        setBaseline(null)
-        clearBaseline()
-        workflowGraphsRef.current.set(UNNAMED_KEY, graph)
-        setPendingSource(home)
+        if (!beginDraft('local', graph)) return
         showNotice(tr('notice.imported', { n: graph.nodes.length }))
-        // An imported workflow often uses types this canvas has never seen; ask the active backend
-        // for their shapes instead of leaving red placeholders behind.
-        if (graph.nodes.some((node) => node.missing === true)) {
-          const owner = backends.find((backend) => isServiceReady(backend.id) === true)
-          if (owner !== undefined) void prepareBackend(owner)
-        }
         focusGraph(graph)
       }
 
       /** The local library's import: any file format the canvas itself can read. */
-      function localImporter(file, context) {
-        return { graph: context.parse(file.text, 'local') }
+      async function convertWire(body) {
+        const response = await fetch('/node-canvas/document', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        })
+        const result = await response.json()
+        if (!result.ok) throw new Error(result.error || tr('notice.badFile'))
+        return result
       }
 
-      /**
-       * What a source does with an imported file, if it does anything at all. Import belongs to the
-       * source: a format an extension brought stays inside that extension, and a source that
-       * declares nothing simply has no import slot.
-       */
-      function importerOf(sourceId) {
-        if (sourceId === 'local') return localImporter
-        const registered = sourceOfHome(sourceId)
-        if (registered !== null) {
-          return typeof registered.importWorkflow === 'function' ? registered.importWorkflow : null
+      async function localImporter(file) {
+        const parsed = JSON.parse(file.text)
+        let document = parsed
+        if (parsed?.format !== 'canvas-wire') {
+          document = null
+          for (const adapter of adapters) {
+            document = await adapter.parse(parsed, adapterContext())
+            if (document != null) break
+          }
+          if (!document) throw new Error(tr('notice.badFile'))
         }
-        const backend = backends.find((item) => item.id === sourceId)
-        return backend !== undefined && typeof backend.importWorkflow === 'function' ? backend.importWorkflow : null
+        const { graph } = await convertWire({ document })
+        return { graph: hydrateGraph(normalizeGraph(graph), definitionFor) }
       }
+
+      function importerOf() { return localImporter }
 
       /** The top-most node whose box holds this graph point, if any. */
       function nodeAtPoint(point) {
-        const nodes = graphRef.current.nodes
-        for (let index = nodes.length - 1; index >= 0; index -= 1) {
-          const node = nodes[index]
+        let top = null
+        for (const node of graphRef.current.nodes) {
           if (point.x < node.x || point.x > node.x + node.w) continue
-          if (point.y < node.y || point.y > node.y + nodeHeight(node)) continue
-          return node
+          if (point.y < node.y || point.y > node.y + (drawnHeights.get(node.id) ?? nodeHeight(node))) continue
+          if (!top || (layers.get(node.id) ?? 0) >= (layers.get(top.id) ?? 0)) top = node
         }
-        return null
+        return top
       }
 
       /** A file dragged over the panel: say it can be dropped, without hijacking other drags. */
@@ -7305,17 +6829,9 @@ const thumbCache = new Map()
       async function runImport(importer, sourceId, file) {
         let result
         try {
-          result = await importer(file, {
-            source: sourceId,
-            // Scoped to this source: its own adapter, or the canvas' own document format.
-            parse: (text, sourceName) => graphFromText(
-              text,
-              sourceName === undefined ? sourceId : sourceName,
-              sourceId,
-            ),
-          })
-        } catch {
-          showNotice(tr('notice.badFile'))
+          result = await importer(file)
+        } catch (error) {
+          showNotice(tr('notice.openFailed', { message: error.message }))
           return
         }
         const graph = result === null || result === undefined ? null : result.graph
@@ -7366,6 +6882,7 @@ const thumbCache = new Map()
         if (typeof Element === 'undefined') return false
         const target = event.target
         if (target instanceof Element !== true) return false
+        if (target.closest('[data-wire-drag]') && !target.closest('input,select,button,textarea,a,[contenteditable]')) return false
         return target.closest('[data-nc-view]') !== null
       }
 
@@ -7380,7 +6897,6 @@ const thumbCache = new Map()
           setDialog(null)
           setExtensionMenu(false)
           setExtensionHover(null)
-          setExtensionDialog(null)
           focusShell()
           capture(event)
           rightDraggedRef.current = false
@@ -7393,7 +6909,6 @@ const thumbCache = new Map()
         setDialog(null)
         setExtensionMenu(false)
         setExtensionHover(null)
-        setExtensionDialog(null)
         focusShell()
         capture(event)
         if (event.button === 0 && (event.ctrlKey || event.metaKey)) {
@@ -7434,6 +6949,15 @@ const thumbCache = new Map()
         rect.setAttribute('y', String(geometry.oy + (-y / k) * scale))
         rect.setAttribute('width', String(Math.max(4, (width / k) * scale)))
         rect.setAttribute('height', String(Math.max(4, (height / k) * scale)))
+      }
+
+      /** Keep a minimap node aligned with an imperative graph drag in the same animation frame. */
+      function paintMinimapNodePosition(id, x, y) {
+        const rect = miniNodesRef.current.get(id)
+        const geometry = miniGeomRef.current
+        if (rect === undefined || geometry === null) return
+        rect.setAttribute('x', String(geometry.ox + x * geometry.scale))
+        rect.setAttribute('y', String(geometry.oy + y * geometry.scale))
       }
 
       /**
@@ -7519,13 +7043,15 @@ const thumbCache = new Map()
         for (const id of drag.ids) {
           const item = drag.parts.nodes.get(id)
           if (item !== undefined) item.style.transform = 'translate(' + dx + 'px, ' + dy + 'px)'
+          const start = drag.starts.get(id)
+          if (start !== undefined) paintMinimapNodePosition(id, start.x + dx, start.y + dy)
         }
         for (const link of drag.parts.links) {
-          const from = {
+          const from = { ...link.from, top: link.from.top + (link.fromMoves ? dy : 0),
             x: link.from.x + (link.fromMoves === true ? dx : 0),
             y: link.from.y + (link.fromMoves === true ? dy : 0),
           }
-          const to = {
+          const to = { ...link.to, top: link.to.top + (link.toMoves ? dy : 0),
             x: link.to.x + (link.toMoves === true ? dx : 0),
             y: link.to.y + (link.toMoves === true ? dy : 0),
           }
@@ -7539,9 +7065,12 @@ const thumbCache = new Map()
         if (drag.parts === undefined) return
         for (const id of drag.ids) {
           const item = drag.parts.nodes.get(id)
-          if (item === undefined) continue
-          item.style.transform = ''
-          item.style.willChange = ''
+          if (item !== undefined) {
+            item.style.transform = ''
+            item.style.willChange = ''
+          }
+          const start = drag.starts.get(id)
+          if (start !== undefined) paintMinimapNodePosition(id, start.x, start.y)
         }
         for (const link of drag.parts.links) {
           const d = linkPath(link.from, link.to)
@@ -7599,7 +7128,7 @@ const thumbCache = new Map()
         }
         const hit = new Set()
         for (const node of graphRef.current.nodes) {
-          const height = nodeHeight(node)
+          const height = drawnHeights.get(node.id) ?? nodeHeight(node)
           const inside = node.x < rect.x + rect.w && node.x + node.w > rect.x
             && node.y < rect.y + rect.h && node.y + height > rect.y
           if (inside) hit.add(node.id)
@@ -7681,11 +7210,13 @@ const thumbCache = new Map()
               // The opposite edge stays put: dragging the left or top edge moves the node while
               // it resizes, so the graph does not appear to shift underneath the pointer.
               const next = { ...node }
-              const floor = minimumHeight(node)
+              const spec = node.wire && richViews?.registry.get(node.type)?.definition
+              const minWidth = spec?.minWidth || NODE_MIN_W
+              const floor = Math.max(minimumHeight(node),spec?.minHeight || 0)
               if (drag.axisX === 1) {
-                next.w = Math.round(clamp(drag.w0 + dx, NODE_MIN_W, NODE_MAX_W))
+                next.w = Math.round(clamp(drag.w0 + dx, minWidth, NODE_MAX_W))
               } else if (drag.axisX === -1) {
-                next.w = Math.round(clamp(drag.w0 - dx, NODE_MIN_W, NODE_MAX_W))
+                next.w = Math.round(clamp(drag.w0 - dx, minWidth, NODE_MAX_W))
                 next.x = Math.round(drag.x0 + drag.w0 - next.w)
               }
               if (drag.axisY === 1) {
@@ -7736,12 +7267,7 @@ const thumbCache = new Map()
           if (anchor === null) return
           const point = toGraphPoint(event)
           const hit = portAt(point.x, point.y)
-          let ok = true
-          if (hit !== null) {
-            const out = drag.origin.kind === 'out' ? drag.origin : hit
-            const input = drag.origin.kind === 'in' ? drag.origin : hit
-            ok = out.kind === 'out' && input.kind === 'in' && out.nodeId !== input.nodeId
-          }
+          const ok = hit === null || canJoin(graphRef.current, drag.origin, hit)
           setTemp({ from: anchor, to: point, ok, kind: drag.origin.kind, origin: drag.origin, target: hit })
         }
       }
@@ -7809,11 +7335,11 @@ const thumbCache = new Map()
         setTemp(null)
       }
 
-      function openMenu(event, items) {
+      function openMenu(event, items, title = tr('title')) {
         event.preventDefault()
         event.stopPropagation()
         const rect = shellRef.current.getBoundingClientRect()
-        setMenu({ x: event.clientX - rect.left, y: event.clientY - rect.top, items })
+        setMenu({ x: event.clientX - rect.left, y: event.clientY - rect.top, items, title })
       }
 
       function onShellContextMenu(event) {
@@ -7822,14 +7348,16 @@ const thumbCache = new Map()
         if (rightDraggedRef.current === true) return
         openMenu(event, [
           {
-            label: tr('menu.paste'),
+            glyph: 'paste', label: tr('menu.paste'),
             disabled: clipRef.current === null,
             run: () => {
               const count = pasteClipboard(clipRef.current)
               if (count > 0) showNotice(tr('notice.paste', { n: count }))
             },
           },
-          { label: tr('menu.selectAll'), run: selectAll },
+          { glyph: 'selectAll', label: tr('menu.selectAll'), run: selectAll },
+          ...extensionFeatures.commands.map(cmd => ({ label: cmd.label, glyph: cmd.icon ?? 'puzzle',
+            run: () => Promise.resolve().then(() => cmd.run(extensionHelpers())).catch(e => showNotice(e.message)) })),
         ])
       }
 
@@ -7859,53 +7387,84 @@ const thumbCache = new Map()
           : tr('notice.refreshedWithLinks', { name: next.title, n: dropped }))
       }
 
+      function nodeContext(node) {
+        const state = runDetail?.workflow === currentWorkflow ? runDetail.nodes?.[node.id] : undefined
+        return {
+          nodeId:node.id, type:node.type, title:node.title, params:clone(widgetStoreOf(node)),
+          running:!!state && runDetail.status === 'running', status:state?.status,
+          connected:[...node.inputs, ...node.outputs].filter(p => linkedPorts.get(node.id)?.has(p.id)).map(p => p.name),
+          t:(zh,en) => prefersChinese() ? zh : en,
+        }
+      }
+
+      function ownerMenu(node, owner) {
+        if (!owner?.menu) return []
+        const session = extensionSessionRef.current
+        function currentNode() {
+          const live = graphRef.current.nodes.find(item => item.id === node.id)
+          if (docs.active !== activeDoc || session !== extensionSessionRef.current || !live || live.type !== node.type
+            || designer.current.ownerOf(live) !== owner) throw Error(tr('notice.refreshMissing'))
+          return live
+        }
+        try {
+          const rows = typeof owner.menu === 'function' ? owner.menu(nodeContext(node)) : owner.menu
+          return menuBranch(rows, async item => {
+            try {
+              const live = currentNode()
+              await item.run({ ...designer.current.nodeContext(live), notify:showNotice,
+                update:patch => patchParams(currentNode(), clone(patch)),
+                call:(action,payload) => designer.current.callNode(currentNode(),action,payload),
+              })
+            } catch (error) { showNotice(String(error?.message ?? error)) }
+          })
+        } catch (error) {
+          showNotice(String(error?.message ?? error))
+          return []
+        }
+      }
+
       function onNodeContextMenu(event, node) {
         if (rightDraggedRef.current === true) {
           event.preventDefault()
           return
         }
         select(new Set(['n:' + node.id]))
-        // Extensions may add entries for their own node types; they run after the core ones.
-        const extensionItems = extensionFeatures.nodeMenus
-          .filter((item) => typeof item.when !== 'function' || item.when(node) === true)
-          .map((item, index) => ({
-            label: item.label,
-            run: () => {
-              try {
-                item.run(node, extensionHelpers(node))
-              } catch (error) {
-                showNotice(error instanceof Error ? error.message : String(error))
-              }
-            },
-            key: 'ext-menu:' + index,
-          }))
+        const extensionItems = ownerMenu(node, designer.current.ownerOf(node))
+        // Retain the global API for older extensions, isolating each predicate and action.
+        for (const item of extensionFeatures.nodeMenus) {
+          try {
+            if (typeof item.when === 'function' && item.when(node) !== true) continue
+            extensionItems.push({ label:item.label, run:async () => {
+              try { await item.run(node, extensionHelpers(node)) }
+              catch (error) { showNotice(String(error?.message ?? error)) }
+            } })
+          } catch (error) { showNotice(String(error?.message ?? error)) }
+        }
         openMenu(event, [
-          { label: tr('menu.properties'), run: () => openNodeProperties(node.id) },
-          { label: tr('menu.duplicate'), run: duplicateSelection },
+          { glyph: 'gear', label: tr('menu.properties'), run: () => openNodeProperties(node.id) },
+          { glyph: 'duplicate', label: tr('menu.duplicate'), run: duplicateSelection },
           {
-            label: tr('menu.refresh'),
+            glyph: 'refresh', label: tr('menu.refresh'),
             disabled: definitionFor(node) === undefined,
             run: () => refreshNodeFromDefinition(node),
           },
-          { separator: true },
-          {
-            label: node.mode === 2 ? tr('menu.unmute') : tr('menu.mute'),
+          ...(node.wire ? [] : [{ separator:true }, {
+            glyph: node.mode === 2 ? 'play' : 'pause', label: node.mode === 2 ? tr('menu.unmute') : tr('menu.mute'),
             run: () => setNodeMode(node.id, node.mode === 2 ? 0 : 2),
           },
           {
-            label: node.mode === 4 ? tr('menu.unbypass') : tr('menu.bypass'),
+            glyph: 'bypass', label: node.mode === 4 ? tr('menu.unbypass') : tr('menu.bypass'),
             run: () => setNodeMode(node.id, node.mode === 4 ? 0 : 4),
-          },
-          { separator: true },
-          ...(extensionItems.length === 0 ? [] : [...extensionItems, { separator: true }]),
+          }]),
+          ...(extensionItems.length === 0 ? [] : [{ separator:true }, ...extensionItems, { separator:true }]),
           {
-            label: tr('menu.delete'),
+            glyph: 'trash', danger: true, label: tr('menu.delete'),
             run: () => {
               select(new Set(['n:' + node.id]))
               deleteSelection()
             },
           },
-        ])
+        ], node.title || node.type)
       }
 
       /** ComfyUI node modes: 0 always, 2 mute (never), 4 bypass. */
@@ -7923,19 +7482,24 @@ const thumbCache = new Map()
           event.preventDefault()
           return
         }
+        if (node.wire) {
+          openMenu(event, [{ glyph: 'disconnect', label: tr('menu.disconnect'),
+            run: () => disconnectPort(node.id, kind, port.id) }], port.name)
+          return
+        }
         openMenu(event, [
           {
-            label: tr('menu.rename'),
+            glyph: 'edit', label: tr('menu.rename'),
             run: () => setEditing({ kind: 'port', nodeId: node.id, portKind: kind, portId: port.id }),
           },
           {
-            label: tr('menu.portType', { type: port.type }),
+            glyph: 'gear', label: tr('menu.portType', { type: port.type }),
             run: () => setEditing({ kind: 'portType', nodeId: node.id, portKind: kind, portId: port.id }),
           },
-          { label: tr('menu.disconnect'), run: () => disconnectPort(node.id, kind, port.id) },
+          { glyph: 'disconnect', label: tr('menu.disconnect'), run: () => disconnectPort(node.id, kind, port.id) },
           { separator: true },
-          { label: tr('menu.deletePort'), run: () => removePort(node.id, kind, port.id) },
-        ])
+          { glyph: 'trash', danger: true, label: tr('menu.deletePort'), run: () => removePort(node.id, kind, port.id) },
+        ], port.name || port.type)
       }
 
       function onNodePointerDown(event, node) {
@@ -7955,7 +7519,8 @@ const thumbCache = new Map()
         } else if (!next.has(key)) {
           next = new Set([key])
         }
-        select(next)
+        // The capture handler already raised the pressed node, even in a multi-selection.
+        select(next, false)
         const ids = []
         for (const item of next) {
           if (item.startsWith('n:')) ids.push(item.slice(2))
@@ -7975,18 +7540,7 @@ const thumbCache = new Map()
         event.preventDefault()
         setMenu(null)
         focusShell()
-        let origin = { nodeId: node.id, kind, portId: port.id }
-        if (kind === 'in') {
-          const existing = graphRef.current.links.find((link) => link.to[0] === node.id && link.to[1] === port.id)
-          if (existing !== undefined) {
-            pushHistory()
-            updateGraph({
-              nodes: graphRef.current.nodes,
-              links: graphRef.current.links.filter((link) => link.id !== existing.id),
-            })
-            origin = { nodeId: existing.from[0], kind: 'out', portId: existing.from[1] }
-          }
-        }
+        const origin = { nodeId: node.id, kind, portId: port.id }
         const anchor = anchorOf(origin)
         dragRef.current = { kind: 'link', origin }
         if (anchor !== null) {
@@ -8008,7 +7562,7 @@ const thumbCache = new Map()
           x0: node.x,
           y0: node.y,
           w0: node.w,
-          h0: nodeHeight(node),
+          h0: drawnHeights.get(node.id) ?? nodeHeight(node),
           cx0: event.clientX,
           cy0: event.clientY,
           pushed: false,
@@ -8062,11 +7616,13 @@ const thumbCache = new Map()
 
       function onKeyDown(event) {
         const target = event.target
-        if (target !== null && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable === true)) return
+        const chromeAction = target?.closest?.('.nc-toolbar-scroll > button, .nc-library-row, .nc-document-state > button')
+        if (!chromeAction && (target?.closest?.('input,textarea,select,button,[data-nc-view]') || target?.isContentEditable)) return
+        if (chromeAction && !(event.ctrlKey || event.metaKey || event.key === 'Escape')) return
         const mod = event.ctrlKey || event.metaKey
         const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
         // The properties dialog owns the keyboard while it is up; the node behind it must not
-        // be deleted because focus happens to sit on a swatch button.
+        // be deleted because focus happens to sit on a dialog button.
         if (props !== null) {
           if (key === 'escape') closeNodeProperties()
           return
@@ -8114,7 +7670,6 @@ const thumbCache = new Map()
           comboAnchorRef.current = null
           setExtensionMenu(false)
           setExtensionHover(null)
-          setExtensionDialog(null)
           closeBarMenu()
           setEditing(null)
           setProps(null)
@@ -8362,23 +7917,6 @@ const thumbCache = new Map()
         }, BAND_MS + 40)
       }
 
-      /** Pick a library in the menu and show its packs in the band below it. */
-      function openLibrary(id) {
-        setNodePreview(null)
-        setOpenPack(null)
-        setNodesOpen(true)
-        setLibrarySourceOpen(id)
-        openBand('nodes')
-      }
-
-      /** Clicking the library that is already showing closes the band again, like every other row. */
-      function libraryClicked(id) {
-        if (barSection === 'nodes' && librarySourceOpen === id && bandClosing !== true) {
-          closeBand()
-          return
-        }
-        openLibrary(id)
-      }
 
       /** A row that opens a listing below: clicking it again retracts the band. */
       function sectionClicked(id) {
@@ -8390,25 +7928,6 @@ const thumbCache = new Map()
         }
         // Switching listings keeps the band open and only swaps its content.
         openBand(id)
-      }
-
-      function selectSource(id) {
-        if (id === activeSource) return
-        setActiveSource(id)
-        try {
-          localStorage.setItem(SOURCE_KEY, id)
-        } catch {
-          // The choice only has to survive a reload; a full storage simply forgets it.
-        }
-        setOpenPack(null)
-        setLibrarySourceOpen(null)
-        setNodePreview(null)
-        if (id !== 'local') {
-          void loadBackendWorkflows(id)
-          // A backend that is already running supplies its shapes without a boot.
-          const backend = backends.find((item) => item.id === id)
-          if (backend !== undefined && isServiceReady(id) === true) void prepareBackend(backend, { quiet: true })
-        }
       }
 
       function openBand(id) {
@@ -8423,9 +7942,7 @@ const thumbCache = new Map()
         // The library is a directory listing, so it is re-read every time it is shown.
         if (id === 'workflows') {
           loadWorkflows()
-          if (activeSource !== 'local') void loadBackendWorkflows(activeSource)
         } else if (id === 'nodes') loadPacks()
-        else if (activeSource !== 'local') void loadBackendWorkflows(activeSource)
       }
 
       /** The element that sits where the canvas sits: its left edge is what the sidebar leaves. */
@@ -8731,6 +8248,7 @@ const thumbCache = new Map()
           const next = hydrateNode(stamped, definitionFor)
           const same = stamped === node
             && Boolean(node.missing) === Boolean(next.missing)
+            && Boolean(node.wire) === Boolean(next.wire)
             && (node.inputs?.length ?? 0) === next.inputs.length
             && (node.outputs?.length ?? 0) === next.outputs.length
             && (node.widgetSpecs?.length ?? 0) === next.widgetSpecs.length
@@ -8750,17 +8268,15 @@ const thumbCache = new Map()
           updateGraph({ nodes, links: graph.links })
           if (baseline !== null && currentWorkflow !== null && baseline.name === currentWorkflow
             && baseline.json === before) {
-            const rebased = { name: currentWorkflow, json: after }
-            workflowBaselinesRef.current.set(currentWorkflow, after)
+            const rebased = { ...baseline, json: after }
+            activeDoc.saved = rebased
             setBaseline(rebased)
             storeBaseline(rebased)
           }
         }
       }, [packsReady, packs, graph.nodes, baseline, currentWorkflow])
 
-      // Restore the previous session's unsaved canvas, but only once every node type it uses is
-      // installed. A draft from an older format would render as a graph full of empty controls,
-      // so it is dropped instead of resurrected.
+      // Recover drafts without discarding missing definitions or silently writing to disk.
       React.useEffect(() => {
         if (pendingPinnedAudit === 0) return
         const rejected = pendingPinnedAudit
@@ -8779,38 +8295,18 @@ const thumbCache = new Map()
         }
         pendingDraftRef.current = null
         store.set('draftApplied', true)
-        const usable = draft.graph.nodes.every((node) => definitionFor(node) !== undefined)
-        if (usable !== true) {
-          clearDraft()
-          return
-        }
-        updateGraph(hydrateGraph(draft.graph, definitionFor))
-        if (draft.workflow !== null) setCurrentWorkflow(draft.workflow)
-        if (draft.pending !== null) setPendingSource(draft.pending)
-        setCurrentHome(draft.home)
-        setBaseline(loadBaseline())
+        const restored = hydrateGraph(draft.graph, definitionFor)
+        const missing = restored.nodes.some((node) => node.missing)
+        const doc = docs.record(draft.home, draft.workflow)
+        const saved = loadBaseline()
+        doc.saved = saved?.home === draft.home && saved.name === draft.workflow ? saved : null
+        doc.revision = draft.revision ?? doc.saved?.revision ?? null
+        // Recovery must never overwrite a newer disk version on startup.
+        doc.blocked = true
+        if (draft.workflow === null) docs.pending = doc
+        activateDocument(doc, restored)
+        showNotice(tr(missing ? 'notice.draftMissing' : 'notice.draftRestored'))
       }, [packsReady, packs])
-
-      /**
-       * Backends do not interoperate: a ComfyUI node cannot run in a local workflow and a local
-       * node cannot be sent to ComfyUI. Refuse the insertion instead of failing at run time.
-       */
-      function rejectMixedNode(pack) {
-        // A document that belongs to a sandbox source may hold any node: the restriction is a rule
-        // of the workflow, so it follows the document and not the library being browsed.
-        if (documentAllowsMixed()) return false
-        const kind = canvasKind(graphRef.current)
-        // A document that already holds both kinds is not allowed to grow any further: whatever
-        // was added before the guard existed must be split up first.
-        if (kind === 'mixed') {
-          showNotice(tr('notice.mixedCanvas'))
-          return true
-        }
-        if (kind === null) return false
-        if (originKind(originOfPack(pack)) === kind) return false
-        showNotice(kind === 'remote' ? tr('notice.remoteOnly') : tr('notice.localOnly'))
-        return true
-      }
 
       function widgetSpecsOf(node) {
         // A node carries its own schema; the pack is only consulted for nodes created before
@@ -8867,14 +8363,20 @@ const thumbCache = new Map()
       }
 
       function portAnchor(node, kind, portId) {
+        kind = node.inputs.some(p => p.id === portId) ? 'in' : 'out'
         const list = kind === 'in' ? node.inputs : node.outputs
         const port = list.find((item) => item.id === portId)
         if (port === undefined) return null
+        const measured = node.wire && richViews?.registry.has(node.type) && viewOffsets.current.get(node.id)?.get(port.name)
+        if (measured) {
+          const left = measured.side === 'left'
+          return {owner:node.id, top:node.y, side:left?'in':'out', x:node.x + (left ? BORDER : node.w - BORDER), y:node.y + measured.y}
+        }
         const row = portRowIndex(node, kind, port)
         if (row < 0) return null
         return {
           // the node draws a 1px border, so port dots sit on the content box edge, not the outer box
-          x: kind === 'in' ? node.x + BORDER : node.x + node.w - BORDER,
+          owner: node.id, top: node.y, side: kind, x: kind === 'in' ? node.x + BORDER : node.x + node.w - BORDER,
           y: node.y + BORDER + HEADER_H + PAD_TOP + row * PORT_H + PORT_H / 2,
         }
       }
@@ -8987,9 +8489,9 @@ const thumbCache = new Map()
           gap: '5px',
           boxSizing: 'border-box',
           padding: '0 10px',
-          borderRadius: Math.min(PORT_H / 2, height / 2) + 'px',
+          borderRadius: Math.min(5, height / 2) + 'px',
           border: '1px solid var(--dsw-alias-border-l2)',
-          background: 'color-mix(in srgb, var(--dsw-alias-bg-base) 55%, transparent)',
+          background: 'color-mix(in srgb, var(--nc-bg) 45%, transparent)',
           color: skin.text,
           fontSize: '12px',
           lineHeight: '1',
@@ -8998,7 +8500,7 @@ const thumbCache = new Map()
 
         if (spec.multiline === true) {
           return h('div', {
-            key: 'w:' + spec.index,
+            key: 'w:' + spec.index, className: 'nc-widget',
             style: { ...row, alignItems: 'stretch', padding: '4px 8px', borderRadius: '8px' },
           }, h('textarea', {
             ...NO_SPELL,
@@ -9063,7 +8565,7 @@ const thumbCache = new Map()
 
         if (spec.type === 'BOOLEAN') {
           const on = value === true
-          return h('div', { key: 'w:' + spec.index, style: row }, [
+          return h('div', { key: 'w:' + spec.index, className: 'nc-widget', style: row }, [
             label,
             h('span', {
               key: 'value',
@@ -9107,7 +8609,7 @@ const thumbCache = new Map()
             if (options.includes(file) !== true) options.push(file)
           }
           if (options.length === 0) {
-            return h('div', { key: 'w:' + spec.index, style: row }, [label, h('input', {
+            return h('div', { key: 'w:' + spec.index, className: 'nc-widget', style: row }, [label, h('input', {
               ...NO_SPELL,
               defaultValue: shown,
               style: field,
@@ -9133,7 +8635,7 @@ const thumbCache = new Map()
             })])
           }
           if (options.includes(shown) !== true && shown !== '') options.unshift(shown)
-          return h('div', { key: 'w:' + spec.index, style: row }, [
+          return h('div', { key: 'w:' + spec.index, className: 'nc-widget', style: row }, [
             label,
             h('span', {
               key: 'value',
@@ -9152,7 +8654,7 @@ const thumbCache = new Map()
 
         const numeric = spec.type === 'INT' || spec.type === 'FLOAT'
         return h('div', {
-          key: 'w:' + spec.index,
+          key: 'w:' + spec.index, className: 'nc-widget',
           style: row,
           onPointerDown: numeric === true
             ? (event) => scrubWidget(event, node, spec)
@@ -9255,12 +8757,9 @@ const thumbCache = new Map()
         return () => document.removeEventListener('pointerdown', onDown, true)
       }, [comboMenu])
 
-      function renderPortRow(node, kind, port, index) {
+      function renderPortRow(node, kind, port, index, skin) {
         const isInput = kind === 'in'
-        const skin = nodeSkin(node)
-        const connected = graph.links.some((link) => (isInput
-          ? link.to[0] === node.id && link.to[1] === port.id
-          : link.from[0] === node.id && link.from[1] === port.id))
+        const connected = linkedPorts.get(node.id)?.has(port.id)
         const editingPort = editing !== null && (editing.kind === 'port' || editing.kind === 'portType')
           && editing.nodeId === node.id && editing.portKind === kind && editing.portId === port.id
         const editingType = editingPort && editing.kind === 'portType'
@@ -9292,15 +8791,21 @@ const thumbCache = new Map()
             width: dotSize + 'px',
             height: dotSize + 'px',
             background: typeColor(port.type),
-            // the ring matches the node surface, so a coloured node does not get a theme halo
+            // Socket rings stay independent of the extension's card background.
             boxShadow: active
-              ? '0 0 0 2px ' + skin.body + ', 0 0 0 4px ' + ringColor
+              ? '0 0 0 2px var(--nc-panel), 0 0 0 4px ' + ringColor
               : connected
-                ? '0 0 0 2px ' + skin.body + ', 0 0 0 3px ' + typeColor(port.type)
-                : '0 0 0 2px ' + skin.body,
+                ? '0 0 0 2px var(--nc-panel), 0 0 0 3px ' + typeColor(port.type)
+                : '0 0 0 2px var(--nc-panel)',
           },
         }))
 
+        if (index === null) {
+          const anchor = portAnchor(node, kind, port.id)
+          if (!anchor) return null
+          return h('div', {key:port.id, style:{position:'absolute', zIndex:3, left:anchor.x-node.x-BORDER-10,
+            top:anchor.y-node.y-BORDER-10, width:20, height:20}}, React.cloneElement(dot,{style:{...S.dotWrapIn,marginLeft:0}}))
+        }
         function inlineEditor(initial, commit) {
           return h('input', {
             ...NO_SPELL,
@@ -9352,14 +8857,78 @@ const thumbCache = new Map()
         }, isInput ? [dot, label] : [label, dot])
       }
 
+      function patchParams(node, patch) {
+        const current = graphRef.current
+        const live = current.nodes.find(item => item.id === node.id)
+        if (!live || docs.active !== activeDoc || live.type !== node.type) return
+        const widgetStore = { ...widgetStoreOf(live) }
+        const widgets = [...(live.widgets || [])]
+        let changed = false
+        for (const spec of widgetSpecsOf(live)) {
+          if (!Object.hasOwn(patch,spec.name) || Object.is(widgetStore[spec.name],patch[spec.name])) continue
+          widgets[spec.index] = widgetStore[spec.name] = patch[spec.name]
+          changed = true
+        }
+        if (!changed) return
+        const drag = parameterDrag.current
+        if (!drag || drag.nodeId !== node.id || !drag.recorded) pushHistory()
+        if (drag && drag.nodeId === node.id) drag.recorded = true
+        updateGraph({nodes:current.nodes.map(n=>n===live ? {...n,widgetStore,widgets}:n)})
+      }
+
+      async function callNode(node, action, payload = {}) {
+        const state = runDetail?.nodes?.[node.id]
+        if (!state || runDetail.status !== 'running' || runDetail.workflow !== currentWorkflow
+          || (state.classType && state.classType !== node.type)) {
+          throw Error(prefersChinese() ? '请先运行连接图' : 'Start the network first')
+        }
+        const response = await fetch('/node-canvas/run/' + runDetail.id + '/action', {
+          method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({nodeId:node.id,action,payload}),
+        })
+        const reply = await response.json()
+        if (!reply.ok) throw Error(reply.error)
+        return reply.result
+      }
+
+      function renderRich(node, spec, selected, full, skin) {
+        const state = runDetail?.nodes?.[node.id]
+        const running = !!state && runDetail.status === 'running' && runDetail.workflow === currentWorkflow
+        const ports = [...node.inputs,...node.outputs]
+        const props = {
+          definition:spec.definition, title:node.title, nodeId:node.id, params:{...widgetStoreOf(node)}, selected, running, skin,
+          notify:showNotice, status:state?.status, error:state?.error ?? (state && runDetail?.error),
+          result:state?.result ?? (state?.value == null ? undefined : {value:state.value}),
+          connected:ports.filter(p=>linkedPorts.get(node.id)?.has(p.id)).map(p=>p.name),
+          t:(zh,en)=>prefersChinese()?zh:en, update:patch=>patchParams(node,patch),
+          call:(action,payload) => callNode(node,action,payload),
+        }
+        const measure = next => {
+          const old = viewOffsets.current.get(node.id)
+          if (old && old.size === next.size && [...next].every(([id,p])=>old.get(id)?.y===p.y && old.get(id)?.side===p.side)) return
+          viewOffsets.current.set(node.id,next)
+          redrawView()
+        }
+        return h('div',{key:'rich',style:{position:'absolute',inset:(full?0:HEADER_H)+'px 0 0',borderRadius:'inherit'}},
+          h(richViews.Boundary,{key:node.type, onFail:()=>{
+            viewOffsets.current.delete(node.id)
+            setFailedViews(prev=>new Set(prev).add(node.id))
+            showNotice(tr('wire.missingView'))
+          }, fallback:h('div',{style:{padding:12}},tr('wire.missingView'))},
+            h(richViews.Content,{component:spec.component,measure,full,props})))
+      }
+
       function renderNode(node, phantom) {
+        const rich = !phantom && node.wire && !failedViews.has(node.id) && richViews?.registry.get(node.type)
+        const full = rich && rich.definition.frame === 'custom'
         const selected = phantom !== true && selection.has('n:' + node.id)
+
         const editingTitle = phantom !== true && editing !== null && editing.kind === 'title' && editing.nodeId === node.id
         const sockets = socketInputsOf(node)
         const widgetSpecs = widgetSpecsOf(node)
         const drawnWidgets = widgetSpecs.filter((spec) => spec.hidden !== true)
         const portRows = Math.max(sockets.length, node.outputs.length)
-        const skin = nodeSkin(node)
+        const overrides = extensionSkin(designer.current.ownerOf(node), () => nodeContext(node))
+        const skin = nodeSkin(overrides)
         const sourceLabel = sourceLabelOf(node)
         const preview = previewOf(node)
         // An extension may add an extra area below the controls for node types it knows.
@@ -9372,10 +8941,11 @@ const thumbCache = new Map()
         const viewMin = view === null
           ? 0
           : (typeof view.minHeight === 'number' && view.minHeight > 0 ? view.minHeight : 2 * PORT_H)
-        const tailMin = Math.max(previewMin, viewMin)
+        const tailMin = Math.max(previewMin, viewMin, node.wire ? 2 * PORT_H : 0)
         const minBody = portRows * PORT_H + fixedWidgets * PORT_H + multilineWidgets * 60 + tailMin
         const contentHeight = 2 * BORDER + HEADER_H + Math.max(minBody, PORT_H) + PAD_TOP + PAD_BOTTOM
-        const height = Math.max(nodeHeight(node), contentHeight)
+        const height = rich ? Math.max(nodeHeight(node), rich.definition.minHeight || 0) : Math.max(nodeHeight(node), contentHeight)
+        if (!phantom) drawnHeights.set(node.id, height)
         const leftover = Math.max(0,
           height - 2 * BORDER - HEADER_H - portRows * PORT_H - fixedWidgets * PORT_H - tailMin)
         const multilineHeight = multilineWidgets > 0
@@ -9413,16 +8983,26 @@ const thumbCache = new Map()
                 display: 'flex',
                 overflow: 'hidden',
               },
-            }, renderNodeView(node, view))
-        const bodyHeight = Math.max(cursor + Math.max(previewHeight, viewHeight), PORT_H)
+            }, renderNodeView(node, view, skin))
+        const bodyHeight = Math.max(cursor + Math.max(previewHeight, viewHeight, node.wire ? height - 2 * BORDER - HEADER_H - PAD_TOP - PAD_BOTTOM - cursor : 0), PORT_H)
+        const nodeState = phantom ? null : runDetail?.nodes?.[node.id]
         const muted = num(node.mode, 0) === 2
         const bypassed = num(node.mode, 0) === 4
         return h('div', {
           key: node.id,
           // The drag moves this element directly, without waking React.
           'data-node-id': node.id,
+          // Capture before resize grips, widgets and extension views stop propagation. Leave
+          // focus, text selection and pointer capture to their existing handlers.
+          onPointerDownCapture: phantom ? undefined : (event) => {
+            if (event.button !== 0) return
+            if ((event.shiftKey || event.ctrlKey || event.metaKey) && selectionRef.current.has('n:' + node.id)) return
+            if (rich && event.target.closest?.('[data-wire-body] input[type=range]')) parameterDrag.current = {nodeId:node.id}
+            raiseNodes(new Set([node.id]))
+          },
           style: {
             ...S.node,
+            zIndex: layers.get(node.id) ?? 0,
             left: node.x,
             top: node.y,
             width: node.w,
@@ -9434,7 +9014,7 @@ const thumbCache = new Map()
             ...(phantom === true ? { pointerEvents: 'none' } : null),
             ...(selected ? S.nodeSelected : null),
             // The node the local executor is on right now: a live edge, not a stored state.
-            ...(phantom !== true && runningNodeId !== null && node.id === runningNodeId
+            ...(phantom !== true && runningNodeIds.has(node.id)
               ? { outline: '2px solid var(--dsw-alias-brand-primary)', outlineOffset: '1px' }
               : null),
           },
@@ -9442,7 +9022,7 @@ const thumbCache = new Map()
           onDoubleClick: (event) => event.stopPropagation(),
           onContextMenu: (event) => onNodeContextMenu(event, node),
         }, [
-          h('div', {
+          full ? null : h('div', {
             key: 'header',
             style: {
               ...S.header,
@@ -9486,22 +9066,32 @@ const thumbCache = new Map()
                     setEditing({ kind: 'title', nodeId: node.id })
                   },
                 }, node.title === '' ? tr('node.new', { n: '' }).trim() : node.title),
+            !nodeState ? null : h('span', {
+              key: 'execution-status', title: nodeState.error || nodeState.resource || tr('run.' + nodeState.status),
+              style: { ...S.nodeSource, color: nodeState.status === 'error' ? 'var(--dsw-alias-state-error-primary)' : skin.text },
+            }, tr('run.' + nodeState.status) + (nodeState.iteration ? ' ' + nodeState.iteration : '')),
             sourceLabel === '' ? null : h('span', {
               key: 'source',
               style: {
-                ...S.nodeSource,
+                ...S.nodeSource, maxWidth: '35%', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap',
                 color: skin.text,
                 background: 'color-mix(in srgb, ' + skin.text + ' 14%, transparent)',
               },
             }, sourceLabel),
           ]),
-          h('div', {
+          rich ? renderRich(node,rich,selected,full,overrides) : h('div', {
             key: 'ports',
             style: { position: 'relative', height: bodyHeight + PAD_TOP + PAD_BOTTOM },
           }, [
-            ...sockets.map((port, index) => renderPortRow(node, 'in', port, index)),
-            ...node.outputs.map((port, index) => renderPortRow(node, 'out', port, index)),
+            ...sockets.map((port, index) => renderPortRow(node, 'in', port, index, skin)),
+            ...node.outputs.map((port, index) => renderPortRow(node, 'out', port, index, skin)),
             ...widgetEls,
+            node.wire && !view && !preview ? h('div', {
+              key: 'wire-value', 'data-nc-view': '', 'data-wire-value': '', title: nodeState?.value ?? nodeState?.error ?? runDetail?.error ?? '',
+              style: { position: 'absolute', top: PAD_TOP + cursor, left: 10, right: 10, bottom: PAD_BOTTOM,
+                overflow: 'auto', userSelect: 'text', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12,
+                color: skin.text, opacity: nodeState?.value == null ? 0.65 : 1 },
+            }, nodeState?.value ?? nodeState?.error ?? runDetail?.error ?? (nodeState ? tr('run.' + nodeState.status) : '↔ ' + node.type)) : null,
             previewEl,
             viewEl,
             node.missing === true
@@ -9513,6 +9103,7 @@ const thumbCache = new Map()
                 ? h('div', { key: 'none', style: { ...S.noPorts, color: skin.muted } }, tr('node.noPorts'))
                 : null,
           ]),
+          ...(rich ? [...node.inputs.map(p=>renderPortRow(node,'in',p,null,skin)),...node.outputs.map(p=>renderPortRow(node,'out',p,null,skin))] : []),
           selected ? h('div', { key: 'resize-e', style: S.resizeEdgeRight, onPointerDown: (event) => onResizePointerDown(event, node, 1, 0) }) : null,
           selected ? h('div', { key: 'resize-w', style: S.resizeEdgeLeft, onPointerDown: (event) => onResizePointerDown(event, node, -1, 0) }) : null,
           selected ? h('div', { key: 'resize-s', style: S.resizeEdgeBottom, onPointerDown: (event) => onResizePointerDown(event, node, 0, 1) }) : null,
@@ -9534,7 +9125,7 @@ const thumbCache = new Map()
         const d = linkPath(from, to)
         const selected = selection.has('l:' + link.id)
         // A link takes the colour of the output it leaves, so the line and its port dot agree.
-        const sourcePort = fromNode.outputs.find((port) => port.id === link.from[1])
+        const sourcePort = [...fromNode.outputs, ...fromNode.inputs].find((port) => port.id === link.from[1])
         const lineColor = typeColor(sourcePort === undefined ? '*' : sourcePort.type)
         // the link layer is scaled with the canvas, so widths divide by zoom to stay constant on screen
         const zoom = view.k
@@ -9553,11 +9144,11 @@ const thumbCache = new Map()
               focusShell()
               const next = event.shiftKey ? new Set(selectionRef.current) : new Set()
               next.add('l:' + link.id)
-              select(next)
+              select(next, false)
             },
             onContextMenu: (event) => openMenu(event, [
               {
-                label: tr('menu.delete'),
+                glyph: 'trash', danger: true, label: tr('menu.delete'),
                 run: () => {
                   pushHistory()
                   const current = graphRef.current
@@ -9583,50 +9174,17 @@ const thumbCache = new Map()
       }
 
       function renderMenu() {
-        if (menu === null) return null
-        const width = 192
-        const height = menu.items.reduce((total, item) => total + (item.separator === true ? 9 : 26), 0) + 8
-        const { w: areaW, h: areaH } = shellSize()
-        return h('div', {
-          key: 'menu',
-          role: 'menu',
-          style: {
-            ...S.menu,
-            left: clamp(menu.x, 6, Math.max(6, areaW - width - 6)),
-            top: clamp(menu.y, 6, Math.max(6, areaH - height - 6)),
-            width,
-          },
-          onPointerDown: (event) => event.stopPropagation(),
-          onContextMenu: (event) => {
-            event.preventDefault()
-            event.stopPropagation()
-          },
-        }, menu.items.map((item, index) => (item.separator === true
-          ? h('div', { key: 's' + index, style: S.menuSep })
-          : h('button', {
-              key: 'i' + index,
-              type: 'button',
-              role: 'menuitem',
-              disabled: item.disabled === true,
-              style: item.disabled === true ? { ...S.menuItem, ...S.menuItemOff } : S.menuItem,
-              onClick: () => {
-                setMenu(null)
-                if (item.disabled !== true) item.run()
-                // The clicked item disappears with the menu; without this the document loses the
-                // canvas as the focus target and every shortcut stops working.
-                focusShell()
-              },
-            }, item.label))))
+        return menu && h(CanvasMenu, { key: 'menu', menu, dismiss: () => setMenu(null), focusShell })
       }
 
       function renderProperties() {
         if (props === null) return null
         const node = graph.nodes.find((item) => item.id === props.nodeId)
         if (node === undefined) return null
-        const current = node.color ?? null
         return h('div', {
           key: 'props',
-          style: S.propsBackdrop,
+          className: 'nc-properties', style: S.propsBackdrop,
+          onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); closeNodeProperties() } },
           onPointerDown: (event) => {
             event.stopPropagation()
             closeNodeProperties()
@@ -9717,49 +9275,6 @@ const thumbCache = new Map()
               }),
             ]),
           ]),
-          h('div', { key: 'label-color', style: S.fieldLabel }, tr('props.color')),
-          h('div', { key: 'swatches', style: S.swatchGrid }, [
-            ...COLOR_PRESETS.map((preset) => h('button', {
-              key: preset.id,
-              type: 'button',
-              title: tr(preset.labelKey),
-              'aria-label': tr(preset.labelKey),
-              'aria-pressed': current === preset.id,
-              style: {
-                ...S.swatch,
-                background: preset.body,
-                borderColor: preset.border,
-                ...(current === preset.id ? S.swatchOn : null),
-              },
-              onClick: () => setNodeColor(node.id, preset.id),
-            })),
-            h('button', {
-              key: 'theme-default',
-              type: 'button',
-              title: tr('props.noColor'),
-              'aria-label': tr('props.noColor'),
-              'aria-pressed': current === null,
-              style: {
-                ...S.swatch,
-                background: 'transparent',
-                borderColor: 'var(--dsw-alias-border-l2)',
-                ...(current === null ? S.swatchOn : null),
-              },
-              onClick: () => setNodeColor(node.id, null),
-            }, h('svg', {
-              width: 20,
-              height: 20,
-              viewBox: '0 0 20 20',
-              fill: 'none',
-              stroke: 'var(--dsw-alias-label-secondary)',
-              strokeWidth: 1.5,
-              'aria-hidden': true,
-              style: { display: 'block' },
-            }, [
-              h('circle', { key: 'ring', cx: 10, cy: 10, r: 6.5, opacity: 0.7 }),
-              h('path', { key: 'slash', d: 'M5.6 14.4 14.4 5.6' }),
-            ])),
-          ]),
           h('label', { key: 'label-widgets', style: S.fieldLabel }, tr('props.widgets')),
           h('textarea', {
             ...NO_SPELL,
@@ -9820,6 +9335,10 @@ const thumbCache = new Map()
         }
         const children = graph.nodes.map((node) => h('rect', {
           key: node.id,
+          ref: (element) => {
+            if (element === null) miniNodesRef.current.delete(node.id)
+            else miniNodesRef.current.set(node.id, element)
+          },
           x: ox + node.x * scale,
           y: oy + node.y * scale,
           width: Math.max(2, node.w * scale),
@@ -9899,26 +9418,50 @@ const thumbCache = new Map()
         }
       }
 
-      // What the canvas is made of, for the corner capsule: empty, local, remote, mixed, or
-      // undecided while some node's pack is not loaded yet. Read once per node set rather than per
-      // render: the reading can only change when a node is added, removed or changed, and moving a
-      // node around must not pay for it.
-      const graphKind = React.useMemo(() => canvasKind(graph), [graph.nodes])
-      const canvasSourceState = graph.nodes.length === 0
-        ? 'empty'
-        : (graphKind ?? 'resolving')
+      const missingTypes = [...new Set(graph.nodes.filter(n => n.missing).map(n => n.type))]
       // The canvas always *is* one library workflow, so the run it follows is that workflow's.
       const localRun = currentWorkflow === null ? null : (latestRun(currentWorkflow) ?? null)
       const localRunning = localRun !== null && localRun.status === 'running'
       // The graph node the local executor is on. Only a local run reports this: a mapped
       // ComfyUI workflow runs somewhere else and has no per-node picture to offer.
-      const runningNodeId = localRunning && localRun.current !== null && localRun.current !== undefined
-        ? localRun.current.node
-        : null
+      const runningNodeIds = new Set(localRunning ? (localRun.active ?? [localRun.current]).filter(Boolean).map((task) => task.node) : [])
 
+      const task = localRun
+      const stopping = task?.cancelling || task?.cleaning
+      const taskActive = task?.status === 'running'
+      function runCurrentDocument() {
+        if (stopping) return
+        if (!currentWorkflow) {
+          if (!docs.pending) {
+            docs.pending = activeDoc
+            setPendingSource(activeDoc.home)
+          }
+          askToSavePending()
+        } else void runWorkflow(currentWorkflow, currentHome)
+      }
+      const review = localRunning && localRun.active?.find(item => item.status === 'waiting_user')
+      const [controlBusy, setControlBusy] = React.useState(false)
+      async function controlTask(action, accepted) {
+        if (!localRun || controlBusy || stopping) return
+        setControlBusy(true)
+        try {
+          const response = await fetch('/node-canvas/run/' + localRun.id + '/' + action, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(action === 'review' ? { canvasId: review.node, accepted } : {}),
+          })
+          const result = await response.json()
+          if (!response.ok || !result.ok) throw new Error(result.error ?? 'HTTP ' + response.status)
+        } catch (error) { showNotice(error.message) }
+        finally { await runController.refreshRuns(); setControlBusy(false) }
+      }
+      function controlButton(key, action) {
+        return h('button', { key, type: 'button', onClick: action, disabled: controlBusy || !!stopping,
+          style: { ...S.iconBtn, width: 'auto', padding: '0 8px', fontSize: '12px', whiteSpace: 'nowrap' },
+        }, tr('run.' + key))
+      }
       const toolbar = h('div', { key: 'toolbar', ref: toolbarRef, className: 'nc-toolbar-scroll', style: S.toolbar }, [
         h('button', {
-          key: 'brand',
+          key: 'brand', className: 'nc-brand',
           type: 'button',
           title: windowFull ? tr('fullscreen.exit') : tr('fullscreen.enter'),
           'aria-label': windowFull ? tr('fullscreen.exit') : tr('fullscreen.enter'),
@@ -9947,6 +9490,17 @@ const thumbCache = new Map()
         iconButton('save', currentWorkflow === null ? tr('save') : tr('save') + ' · ' + currentWorkflow, saveWorkflow),
         iconButton('saveAs', tr('saveAs'), saveWorkflowAs),
         iconButton('exportWorkflow', tr('exportWorkflow'), exportWorkflow),
+        h('button', { key: 'run-current', className: taskActive ? 'nc-run nc-stop' : 'nc-run', type: 'button', onClick: runCurrentDocument,
+          disabled: !!stopping || (!taskActive && graph.nodes.length === 0),
+          title: (taskActive ? tr('workflow.stop') : tr('workflow.run')) + ' · ' + (currentWorkflow ?? tr('workflow.unnamed')),
+          style: { ...S.primary, gap: '6px', whiteSpace: 'nowrap', boxSizing: 'border-box' },
+        }, [h('span',{key:'glyph'},Glyph(taskActive ? 'stop' : 'play',16)),
+          stopping ? tr('run.stopping') : taskActive ? tr('run.stop') : tr('run.start')]),
+        runDetail ? controlButton('detail', () => setInspectRun(true)) : null,
+        review ? h('span', { key: 'review', role: 'status', title: review.message,
+          style: { display:'flex', alignItems:'center', gap:'4px', fontSize:'12px', whiteSpace:'nowrap' },
+        }, [h('span', { key:'prompt',style:{maxWidth:'32ch',overflow:'hidden',textOverflow:'ellipsis'} }, review.message || tr('run.waiting_user')),
+          controlButton('accept', () => controlTask('review', true)), controlButton('reject', () => controlTask('review', false))]) : null,
         // Extension actions sit with the core tools: same size, same behaviour, additive only.
         ...extensionFeatures.toolbarActions.map((action) => h('button', {
           key: 'ext-action:' + action.id,
@@ -9956,7 +9510,7 @@ const thumbCache = new Map()
           style: S.iconBtn,
           onClick: () => {
             try {
-              action.run(extensionHelpers())
+              Promise.resolve(action.run(extensionHelpers())).catch(error => showNotice(error.message))
             } catch (error) {
               showNotice(error instanceof Error ? error.message : String(error))
             }
@@ -9967,7 +9521,7 @@ const thumbCache = new Map()
         // Right-hand side: run the canvas (the one temporary workflow) and show whether it is
         // the saved library workflow or a draft.
         h('div', {
-          key: 'workflow-state',
+          key: 'workflow-state', className: 'nc-document-state',
           style: {
             marginLeft: 'auto',
             display: 'flex',
@@ -9977,43 +9531,23 @@ const thumbCache = new Map()
             ...doorPinned(),
           },
         }, [
-          // What this canvas is made of: empty, local, remote, mixed, or not yet decided.
-          h('div', {
-            key: 'canvas-kind',
-            title: tr('canvas.kind.' + canvasSourceState),
-            'aria-label': tr('canvas.kind.' + canvasSourceState),
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: '5px',
-              height: '22px',
-              padding: '0 9px',
-              borderRadius: '11px',
-              fontSize: '11px',
-              whiteSpace: 'nowrap',
-              background: 'color-mix(in srgb, '
-                + (canvasSourceState === 'local' || canvasSourceState === 'remote'
-                  ? 'var(--dsw-alias-state-success-primary)'
-                  : canvasSourceState === 'mixed'
-                    ? 'var(--dsw-alias-state-warn-primary)'
-                    : canvasSourceState === 'resolving'
-                      ? 'var(--dsw-alias-state-error-primary)'
-                      : 'var(--dsw-alias-label-secondary)') + ' 14%, transparent)',
-              color: canvasSourceState === 'local' || canvasSourceState === 'remote'
-                ? 'var(--dsw-alias-state-success-primary)'
-                : canvasSourceState === 'mixed'
-                  ? 'var(--dsw-alias-state-warn-primary)'
-                  : canvasSourceState === 'resolving'
-                    ? 'var(--dsw-alias-state-error-primary)'
-                    : 'var(--dsw-alias-label-secondary)',
-            },
-          }, [
-            h('span', {
-              key: 'dot',
-              style: { width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor' },
-            }),
-            h('span', { key: 'text' }, tr('canvas.kind.' + canvasSourceState)),
-          ]),
+          currentWorkflow ? h('span', { key: 'document-name', className: 'nc-document-name', title: currentWorkflow,
+            style: { maxWidth: '16ch', textOverflow: 'ellipsis', whiteSpace: 'nowrap', overflow: 'hidden', fontSize: '12px' },
+          }, currentWorkflow) : null,
+          task?.error ? h('span', { key: 'run-error', role: 'alert', title: task.error,
+            style: { color: 'var(--dsw-alias-state-error-primary)', maxWidth:'22ch', fontSize:'12px', whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' },
+          }, taskActive ? tr('run.offline') : task.error) : null,
+          (saveIssue || unsaved) ? h('button', {
+            key: 'save-state', className: 'nc-save-state', type: 'button', title: saveIssue ? saveIssue + ' · ' + tr('saveAs') : tr('save'),
+            onClick: saveIssue ? saveWorkflowAs : saveWorkflow,
+            style: { ...S.iconBtn, width: 'auto', padding: '0 9px', fontSize: '12px', whiteSpace: 'nowrap',
+              background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-state-warn-primary)' },
+          }, saveIssue ? tr('notice.paused') : tr('workflow.unsaved')) : null,
+          missingTypes.length ? h('button', {
+            key: 'missing-types', type: 'button', title: missingTypes.join('\n'),
+            style: { ...S.iconBtn, width: 'auto', padding: '0 8px', color: 'var(--dsw-alias-state-warn-primary)' },
+            onClick: () => openSettings(EXTENSIONS_SECTION),
+          }, tr('workflow.reading.missing') + ' · ' + missingTypes.length) : null,
           avatarGlyph(30, true),
           h('button', {
             key: 'extensions',
@@ -10047,13 +9581,13 @@ const thumbCache = new Map()
         : h('div', {
             key: 'drag-phantom',
             ref: phantomRef,
-            style: { position: 'absolute', left: 0, top: 0, pointerEvents: 'none' },
+            style: { position: 'absolute', left: 0, top: 0, zIndex: layers.size + 1, pointerEvents: 'none' },
           }, renderNode(nodeDrag.node, true))
 
       const nodesLayer = h('div', {
         key: 'nodes',
         style: { ...S.nodesLayer, transform: 'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.k + ')' },
-      }, [...visible.nodes.map((node) => renderNode(node)), dragPhantom])
+      }, [richViews ? h('style',{key:'kit-css'},richViews.css):null, ...visible.nodes.map((node) => renderNode(node)), dragPhantom])
 
       const overlaySvg = h('svg', {
         key: 'overlay',
@@ -10319,18 +9853,8 @@ const thumbCache = new Map()
       }
 
       function showNodePreview(event, def) {
-        const page = pageRef.current
-        if (page === null) return
-        const pageRect = page.getBoundingClientRect()
-        const rowRect = event.currentTarget.getBoundingClientRect()
-        setNodePreview({
-          def,
-          x: Math.max(8, Math.min(
-            Math.round(rowRect.right - pageRect.left + 8),
-            Math.round(pageRect.width - PREVIEW_W - 8),
-          )),
-          y: Math.max(8, Math.round(rowRect.top - pageRect.top)),
-        })
+        previewAnchor.current = event.currentTarget
+        setNodePreview({ def })
       }
 
       // The ghost is positioned imperatively so a drag never re-renders the graph.
@@ -10342,97 +9866,25 @@ const thumbCache = new Map()
         else placePhantom(drag.point)
       }, [nodeDrag])
 
-      // The menu is one column: the library list, then — below it — the selected library's own
-      // items. Packs unfold in place, so nothing ever grows sideways into the canvas.
-      const sources = [
-        { id: 'local', name: tr('source.local') },
-        ...extensionFeatures.backends.map((backend) => ({ id: backend.id, name: backend.name ?? backend.id })),
-        ...extensionFeatures.sources.map((source) => ({
-          id: source.id,
-          name: settingsText(source.name) || source.id,
-          order: typeof source.order === 'number' ? source.order : 50,
-        })),
-      ]
-      // Everything below is decided by the active source's own declaration, never by a global
-      // switch: a source that declares no library (Local, a backend) keeps the plain pack list, so
-      // no extension's menu can change the menu of a source it does not own.
-      const activeRegistered = sourceOfHome(activeSource)
-      const activeMenuOwner = menuOwnerOf(activeSource)
-      const activeNodes = menuItemOf(activeMenuOwner, 'nodes')
-
-      /**
-       * The picture a source goes by: the account avatar for Local, the icon of the extension that
-       * owns it, and a plain dot for a source that brought none — so names always line up.
-       */
-      function sourceIcon(id, size) {
-        const box = { ...S.sourceCurrentIcon, width: size + 'px', height: size + 'px' }
-        if (id === 'local') return avatarGlyph(size, false)
-        const registered = extensionFeatures.sources.find((item) => item.id === id)
-        const extensionId = registered !== undefined && typeof registered.extension === 'string'
-          ? registered.extension
-          : id
-        const extension = extensions.find((item) => item.id === extensionId)
-        if (extension !== undefined && typeof extension.icon === 'string' && extension.icon !== '') {
-          return h('img', {
-            key: 'icon',
-            src: extensionIconUrl(extension),
-            alt: '',
-            draggable: false,
-            style: box,
-          })
-        }
-        return h('span', { key: 'dot', style: { ...box, borderRadius: '50%', background: 'currentColor', opacity: 0.5 } })
-      }
-
-      /**
-       * The rows a source's own library is built from. The extension decides which rows exist and
-       * what they say; the canvas keeps the interaction — picking, unfolding, and dragging a node
-       * onto the sheet — so no extension has to reimplement it.
-       */
       const libraryRows = {
         hint: (text) => h('div', { key: 'hint:' + text, style: S.libraryHint }, text),
-        header: (text) => h('div', { key: 'header:' + text, style: S.packHeader }, text),
-        hintText: (text) => h('div', { key: 'hint:' + text, style: S.libraryHint }, text),
-        pickRow: (id, options) => {
-          const ready = options?.ready !== false
-          const picked = librarySourceOpen === id
-          const shown = barSection === 'nodes' && picked
-          return h('button', {
-            key: 'library:' + id,
-            type: 'button',
-            title: ready ? (options?.label ?? id) : tr('library.sourceOffline'),
-            style: {
-              ...S.typeRow,
-              opacity: ready ? 1 : 0.55,
-              ...(shown ? S.typeRowActive : null),
-            },
-            onClick: () => libraryClicked(id),
-          }, [
-            h('span', { key: 'icon', style: S.sourceIconSlot }, sourceIcon(id, 14)),
-            h('span', { key: 'name', style: S.typeName }, (ready ? '' : '○ ') + (options?.label ?? id)),
-            h('span', {
-              key: 'note',
-              style: { ...S.libraryHint, padding: 0, marginLeft: 'auto', whiteSpace: 'nowrap' },
-            }, options?.note ?? ''),
-            h('span', { key: 'chevron', style: S.typeChevron }, shown ? '▾' : '▸'),
-          ])
-        },
         packRow: (pack) => {
           const expanded = openPack === pack.id
           return h('button', {
-            key: 'pack:' + pack.id,
+            key: 'pack:' + pack.id, className: 'nc-library-row',
             type: 'button',
-            title: pack.name,
+            title: [pack.name, pack.id, ...(pack.sources || []), pack.error].filter(Boolean).join(' · '),
             style: S.typeRow,
             onClick: () => setOpenPack(expanded ? null : pack.id),
           }, [
             h('span', { key: 'name', style: S.typeName }, pack.name),
+            pack.sources?.length ? h('span', { key: 'source', style: { color: 'var(--nc-muted)', maxWidth: '40%', fontSize: '11px', whiteSpace: 'nowrap', overflow:'hidden', textOverflow:'ellipsis' } }, pack.sources.join(' · ')) : null,
             h('span', { key: 'chevron', style: S.typeChevron }, expanded ? '▾' : '▸'),
           ])
         },
         packOpen: (packOrId) => openPack === (typeof packOrId === 'string' ? packOrId : packOrId?.id),
         nodeRow: (pack, def) => h('button', {
-          key: 'node:' + pack.id + ':' + def.type,
+          key: 'node:' + pack.id + ':' + def.type, className: 'nc-library-row',
           type: 'button',
           title: def.type,
           style: S.nodeRow,
@@ -10454,151 +9906,6 @@ const thumbCache = new Map()
         ]),
       }
 
-      /** What a source's own library is handed: the libraries it can offer, and the row kit. */
-      const libraryContext = {
-        React,
-        h,
-        tr,
-        sources,
-        packsOf: (id) => packs.filter((pack) => sourceOfPack(pack) === id && packVisible(pack)),
-        readyOf: (id) => libraryReady(id) === true,
-        sourceIcon,
-        picked: librarySourceOpen,
-        /** The canvas' own workflow list for the active source, whole or in its three parts. */
-        workflowRows: () => workflowRows,
-        workflowList: () => workflowRows.slice(0, workflowHintAt),
-        workflowHints: () => workflowRows.slice(workflowHintAt, workflowSlotAt),
-        workflowSlots: () => workflowRows.slice(workflowSlotAt),
-        /** Whether this name is the document the canvas currently has open. */
-        isCurrent: (name) => currentWorkflow === name,
-        pick: (id) => libraryClicked(id),
-        ...libraryRows,
-      }
-
-      /**
-       * The rows every source has, drawn by the canvas: the local source has nothing else, and a
-       * source that declares nothing under a name keeps the canvas' row of that name.
-       */
-      function coreMenuItem(id) {
-        if (id === 'nodes') return { id, label: tr('library.section.nodes'), panel: () => packRows }
-        if (id === 'workflows') return { id, label: tr('library.section.workflows'), panel: () => workflowRows }
-        return null
-      }
-
-      // The active source's column: its own items, in the order the canvas knows them first, then
-      // anything else it declared.
-      const menuItems = []
-      {
-        const declared = menuItemsOf(activeMenuOwner)
-        for (const id of ['nodes', 'workflows']) {
-          menuItems.push(declared.find((item) => item.id === id) ?? coreMenuItem(id))
-        }
-        for (const item of declared) {
-          if (item.id !== 'nodes' && item.id !== 'workflows') menuItems.push(item)
-        }
-      }
-
-      /** What a row is called when its source did not name it: the canvas' own wording for known ids. */
-      function sectionLabel(id) {
-        if (id === 'nodes') return tr('library.section.nodes')
-        if (id === 'workflows') return tr('library.section.workflows')
-        return id
-      }
-
-      /** One row of the menu's own column: a panel below, or the rows the source unfolds in place. */
-      const sectionRow = (item) => {
-        // A source that draws rows of its own wants them unfolded under the row; everything else
-        // keeps its panel in the band below. The tint follows what owns the menu, never two rows.
-        const inline = typeof item.rows === 'function'
-        const open = inline ? nodesOpen === true : barSection === item.id
-        const lit = inline
-          ? nodesOpen === true && (barSection === item.id || barSection === null)
-          : open
-        return h('button', {
-          key: 'section:' + item.id,
-          type: 'button',
-          style: lit ? { ...S.typeRow, ...S.typeRowActive } : S.typeRow,
-          onClick: () => {
-            if (inline) {
-              if (nodesOpen === true) {
-                setNodesOpen(false)
-                if (barSection === item.id) closeBand()
-              } else {
-                setNodesOpen(true)
-                if (librarySourceOpen !== null) openLibrary(librarySourceOpen)
-              }
-              return
-            }
-            sectionClicked(item.id)
-          },
-        }, [
-          h('span', { key: 'label', style: S.typeName }, item.label ?? sectionLabel(item.id)),
-          h('span', { key: 'chevron', style: S.typeChevron }, open ? '▾' : '▸'),
-        ])
-      }
-
-      /** The source row: the menu's first line, and the one row the canvas always owns. */
-      const sourceRow = h('button', {
-        key: 'section:source',
-        type: 'button',
-        style: barSection === 'source' ? { ...S.typeRow, ...S.typeRowActive } : S.typeRow,
-        onClick: () => sectionClicked('source'),
-      }, [
-        h('span', { key: 'label', style: S.typeName }, tr('library.section.source')),
-        h('span', { key: 'current', style: S.sourceCurrent }, [
-          sourceIcon(activeSource, 15),
-          h('span', { key: 'name', style: S.sourceCurrentName },
-            (sources.find((entry) => entry.id === activeSource) ?? { name: activeSource }).name),
-        ]),
-        h('span', { key: 'chevron', style: { ...S.typeChevron, marginLeft: '2px' } },
-          barSection === 'source' ? '▾' : '▸'),
-      ])
-
-      /**
-       * The menu a source draws for itself: one item per row the source wants, each with the panel
-       * that belongs behind it. The canvas keeps the menu frame and the rows every source has; what
-       * an item contains, and whether it unfolds in place, is the source's business.
-       */
-      function menuItemsOf(source) {
-        if (source === null || source === undefined) return []
-        const menu = source.menu
-        if (menu === null || typeof menu !== 'object' || Array.isArray(menu.items) !== true) return []
-        return menu.items.filter((item) => item !== null && typeof item === 'object'
-          && typeof item.id === 'string' && item.id !== ''
-          && (typeof item.rows === 'function' || typeof item.panel === 'function'))
-      }
-
-      /** One named item of a source's menu, or null when it draws nothing under that name. */
-      function menuItemOf(source, id) {
-        return menuItemsOf(source).find((item) => item.id === id) ?? null
-      }
-
-      /**
-       * The object that owns a source's menu: the source an extension registered, or the backend
-       * that answers to that name. Local has no owner — its menu is the canvas'.
-       */
-      function menuOwnerOf(sourceId) {
-        if (sourceId === 'local') return null
-        const registered = sourceOfHome(sourceId)
-        if (registered !== null) return registered
-        return backends.find((item) => item.id === sourceId) ?? null
-      }
-
-      /**
-       * The library only offers a backend's packs while that backend is running: its shapes are
-       * unloaded when it stops, so the last session's nodes cannot sit there as if they were usable.
-       */
-      function packVisible(pack) {
-        const source = sourceOfPack(pack)
-        if (source === 'local') return true
-        return isServiceReady(source) === true
-      }
-
-      /** Whether a library can offer nodes right now: the local one always can. */
-      function libraryReady(id) {
-        return id === 'local' || isServiceReady(id) === true
-      }
-
       /**
        * One pack with its nodes, unfolded in place. The band under the menu holds these, so they are
        * a flat list.
@@ -10614,33 +9921,15 @@ const thumbCache = new Map()
         return rows
       }
 
-      // A source that draws its own library fills the menu with the rows it built; the band below
-      // holds whatever it says belongs to the library that was picked.
-      const libraryEl = nodesOpen !== true || activeNodes === null || typeof activeNodes.rows !== 'function'
-        ? null
-        : h('div', {
-            key: 'node-library',
-            style: S.libraryTree,
-          }, activeNodes.rows(libraryContext, librarySourceOpen))
-
-      // A source with packs of its own — Local, a backend — gets the canvas' plain list instead.
-      const packRows = []
-      if (activeNodes === null || typeof activeNodes.panel !== 'function') {
-        if (packsReady !== true) {
-          packRows.push(libraryRows.hint(tr('library.loading')))
-        } else {
-          const list = packs.filter((pack) => sourceOfPack(pack) === activeSource && packVisible(pack))
-          if (list.length === 0) {
-            packRows.push(libraryRows.hint(activeSource === 'local'
-              ? tr('library.empty')
-              : (libraryReady(activeSource) === true ? tr('library.sourceEmpty') : tr('library.sourceOffline'))))
-          } else {
-            packRows.push(...libraryPackRows(list))
-          }
-        }
-      }
-
-
+      const shownPacks = filterPacks(packs, packSearch)
+      const packRows = [h('input', {
+        key: 'search', type: 'search', value: packSearch, placeholder: tr('library.search'), 'aria-label': tr('library.search'),
+        onChange: e => setPackSearch(e.target.value), onKeyDown: e => { if (e.key !== 'Escape') e.stopPropagation() },
+        style: { width:'100%', padding:'6px 8px', boxSizing:'border-box', background:'var(--nc-bg)', color:'var(--nc-ink)', border:'1px solid var(--nc-line)', borderRadius:6, fontSize:12 },
+      })]
+      if (!packsReady) packRows.push(libraryRows.hint(tr('library.loading')))
+      else if (!shownPacks.length) packRows.push(libraryRows.hint(tr(packSearch.trim() ? 'library.noMatches' : 'library.empty')))
+      else packRows.push(...libraryPackRows(shownPacks))
       /** The one-word state a library row reports for a document it holds. */
       function readingCapsule(item) {
         const reading = readingOf(item)
@@ -10670,13 +9959,12 @@ const thumbCache = new Map()
         pendingSource,
         newWorkflowAsk,
         setNewWorkflowAsk,
-        canStartWorkflow,
+        canStartWorkflow: () => true,
         importerOf,
         pickWorkflowFile,
         startPendingWorkflow,
         openPendingWorkflow,
         discardPendingWorkflow,
-        openBackendWorkflow,
         deleteWorkflow,
         renameWorkflow,
         setDialog,
@@ -10685,44 +9973,14 @@ const thumbCache = new Map()
         cancelRunHide,
         readingCapsule,
         workflowRunState,
-        isServiceReady,
         pageRef,
         openMenu,
         workflows,
         workflowsReady,
-        sourceLists,
-        backendLists,
-        activeRegistered,
         openWorkflow,
         readingOf,
       })
       const workflowRows = workflowParts.rows
-      const workflowHintAt = workflowParts.hintAt
-      const workflowSlotAt = workflowParts.slotAt
-
-      const sourceRows = h(SourceList, {
-        key: 'source-list',
-        sources,
-        activeSource,
-        countsOf: (source) => {
-          const ownNodes = menuItemOf(menuOwnerOf(source.id), 'nodes')
-          const nodes = ownNodes !== null
-            ? (typeof ownNodes.count === 'function' ? ownNodes.count(libraryContext) : 0)
-            : packs
-              .filter((pack) => packVisible(pack) && sourceOfPack(pack) === source.id)
-              .reduce((sum, pack) => sum + (Array.isArray(pack.nodes) ? pack.nodes.length : 0), 0)
-          // Named apart from the state it counts: a local const called `workflows` here would
-          // read itself while initialising (and throw before it ever counted anything).
-          const workflowCount = source.id === 'local'
-            ? workflows.length
-            : (sourceOfHome(source.id) !== null
-              ? (sourceLists[source.id] ?? []).length
-              : (backendLists[source.id] ?? []).length)
-          return { nodes, workflows: workflowCount }
-        },
-        onSelect: (id) => selectSource(id),
-        iconOf: (source) => sourceIcon(source.id, 14),
-      })
       // The band slides down out of the menu like a sash window: the slot is already at its final
       // size and the panel inside travels from above it into place, so the content moves with it
       // instead of being revealed line by line.
@@ -10732,37 +9990,46 @@ const thumbCache = new Map()
         + '.nc-combo-item{display:flex;align-items:center;height:22px;padding:0 8px;border-radius:5px;font-size:12px;color:var(--dsw-alias-label-primary);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'
         + '.nc-combo-item:hover{background:var(--dsw-alias-bg-layer-2)}'
         + '.nc-combo-item[data-selected="true"]{color:var(--dsw-alias-brand-primary)}'
-        + '.nc-dialog-primary:hover{background:var(--dsw-alias-button-primary-hover)}'
-        + '.nc-toolbar-scroll{scrollbar-width:none;-ms-overflow-style:none}'
-        + '.nc-toolbar-scroll::-webkit-scrollbar{width:0;height:0;display:none}'
-        + '.nc-menu-scroll{scrollbar-width:none;-ms-overflow-style:none}'
-        + '.nc-menu-scroll::-webkit-scrollbar{width:0;height:0;display:none}'
+        + `
+          .nc-workspace .nc-toolbar-scroll,.nc-workspace .nc-menu-scroll,.nc-workspace .nc-actions,.nc-workspace .nc-form,.nc-workspace .nc-properties [role=dialog]{scrollbar-width:thin;scrollbar-color:var(--dsw-alias-border-l2) transparent;overscroll-behavior:contain}
+          .nc-workspace .nc-toolbar-scroll>button,.nc-workspace .nc-document-state>button,.nc-workspace .nc-actions>button,.nc-workspace .nc-form button,.nc-workspace .nc-properties button,.nc-workspace .nc-library-row{transition:background-color .13s,border-color .13s,color .13s,box-shadow .13s}
+          .nc-workspace .nc-toolbar-scroll>button:not(.nc-run):enabled:hover,.nc-workspace .nc-document-state>button:enabled:hover,.nc-workspace .nc-actions>button:enabled:hover,.nc-workspace .nc-actions>button:focus-visible,.nc-workspace .nc-library-row:hover,.nc-workspace .nc-addon-frame>div:first-child>button:hover{background:var(--nc-rise)!important;border-color:var(--nc-line)!important}
+          .nc-workspace .nc-toolbar-scroll>button:not(.nc-run):enabled:hover{color:var(--nc-ink)!important}
+          .nc-workspace .nc-toolbar-scroll>button:disabled{opacity:.45;cursor:default!important}
+          .nc-workspace .nc-run:enabled:hover,.nc-workspace .nc-dialog-primary:enabled:hover{filter:brightness(.9)}
+          .nc-workspace .nc-stop{color:var(--nc-danger)!important;background:color-mix(in srgb,var(--nc-danger) 10%,var(--nc-bg))!important;border-color:color-mix(in srgb,var(--nc-danger) 38%,transparent)!important}
+          .nc-workspace .nc-save-state{position:static;flex:none;pointer-events:auto}
+          .nc-workspace .nc-actions{outline:none}
+          .nc-workspace .nc-actions-title{padding:5px 10px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--nc-muted);font-size:12px}
+          .nc-workspace .nc-actions>.nc-danger{color:var(--nc-danger)!important}
+          .nc-workspace .nc-actions>.nc-danger:enabled:hover{background:color-mix(in srgb,var(--nc-danger) 9%,var(--nc-panel))!important}
+          .nc-workspace .nc-form{box-shadow:var(--nc-dialog-shadow)!important;border-radius:16px!important;font-size:13px;line-height:1.5}
+          .nc-workspace .nc-form button:enabled:hover,.nc-workspace .nc-properties button:enabled:hover{box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l2)}
+          .nc-workspace :is(.nc-toolbar-scroll,.nc-form,.nc-properties,.nc-actions) :is(button,input,textarea,select):focus-visible,.nc-workspace .nc-library-row:focus-visible,.nc-workspace .nc-addon-frame>div:first-child>button:focus-visible{outline:2px solid var(--nc-key)!important;outline-offset:-2px}
+          .nc-workspace .nc-widget:focus-within{box-shadow:inset 0 0 0 1px var(--nc-key)}
+          .nc-workspace .nc-addon-frame{border-radius:12px!important}
+          .nc-workspace .nc-addon-frame>div:first-child{padding:7px 12px!important}
+          .nc-workspace .nc-menu-scroll{scrollbar-gutter:auto}
+          .nc-workspace .nc-document-state{flex:none}
+          .nc-workspace .nc-toolbar-scroll{container-type:inline-size;container-name:nc-tools}
+          @container nc-tools (max-width:860px){.nc-workspace .nc-brand>span:last-child{display:none}.nc-workspace .nc-document-name{max-width:10ch!important}.nc-workspace .nc-document-state{gap:4px!important}}
+          @container nc-tools (max-width:630px){.nc-workspace .nc-document-name{max-width:7ch!important}.nc-workspace .nc-source-state{padding-inline:5px!important}}
+          @media(prefers-reduced-motion:reduce){.nc-workspace .nc-toolbar-scroll>button,.nc-workspace .nc-actions>button,.nc-workspace .nc-library-row{transition:none}}
+        `
         + '.nc-resize-x:hover,.nc-resize-y:hover{background:color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, transparent)}'
         // Dragged over by the selection rectangle, before the selection is committed: the same
         // look a selected node has, so the commit at the end changes nothing on screen.
         + '.nc-marquee-hit{border-color:var(--dsw-alias-brand-primary)!important;'
-        + 'box-shadow:0 0 0 1px var(--dsw-alias-brand-primary),0 2px 10px rgba(0,0,0,0.14)!important}'
+        + 'box-shadow:0 0 0 1px var(--nc-key),0 3px 12px color-mix(in srgb,var(--nc-key) 12%,transparent)!important}'
         + '.nc-resize-x:active,.nc-resize-y:active{background:color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, transparent)}')
 
-      // The band below the menu carries whatever panel the row that owns the menu has; the rows the
-      // canvas owns answer for themselves.
-      const bandItem = barSection === null
-        ? null
-        : (menuItems.find((item) => item.id === barSection) ?? null)
-      const submenuRows = barSection === null
-        ? []
-        : (bandItem !== null && typeof bandItem.panel === 'function'
-          ? [].concat(bandItem.panel(libraryContext, librarySourceOpen))
-          : (barSection === 'nodes' ? packRows : (barSection === 'workflows' ? workflowRows : sourceRows)))
-
-      // The menu's column: the source row, then every item of the active source, with the rows an
-      // item unfolds itself rendered directly under that item.
-      const menuRows = [sourceRow]
-      for (const item of menuItems) {
-        menuRows.push(sectionRow(item))
-        if (item.id === 'nodes' && typeof item.rows === 'function' && nodesOpen === true) menuRows.push(libraryEl)
-      }
-
+      const submenuRows = barSection === 'nodes' ? packRows : barSection === 'workflows' ? workflowRows : []
+      const menuRows = ['nodes', 'workflows'].map(id => h('button', {
+        key: 'section:' + id, className: 'nc-library-row', type: 'button',
+        style: barSection === id ? { ...S.typeRow, ...S.typeRowActive } : S.typeRow,
+        onClick: () => sectionClicked(id),
+      }, [h('span', { key: 'label', style: S.typeName }, tr('library.section.' + id)),
+        h('span', { key: 'chevron', style: S.typeChevron }, barSection === id ? '▾' : '▸')]))
       const barMenuEl = barMenu === null
         ? null
         : h('div', {
@@ -10779,7 +10046,6 @@ const thumbCache = new Map()
               overflow: 'hidden',
               zIndex: 25,
               pointerEvents: barMenu.open === true ? 'auto' : 'none',
-              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.24)',
             },
             onPointerDown: (event) => event.stopPropagation(),
           }, h('div', {
@@ -10874,7 +10140,6 @@ const thumbCache = new Map()
               overflow: 'hidden',
               zIndex: 25,
               pointerEvents: bandClosing === true ? 'none' : 'auto',
-              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.24)',
             },
             onPointerDown: (event) => event.stopPropagation(),
           }, h('div', {
@@ -10904,7 +10169,7 @@ const thumbCache = new Map()
         section: barSection,
         width: menuDrawnWidth,
         runStateOf: workflowRunState,
-        isRemote: (name) => (backendLists[activeSource] ?? []).includes(name),
+        isRemote: () => false,
         onControl: (hover, remote) => {
           // An unnamed workflow has nothing to run: the click becomes the prompt to name it.
           if (hover.pending === true) {
@@ -10912,16 +10177,14 @@ const thumbCache = new Map()
             return
           }
           const home = hover.home === undefined ? 'local' : hover.home
-          void (remote ? runBackendWorkflow(hover.name) : runWorkflow(hover.name, home))
+          void runWorkflow(hover.name, home)
         },
-        onTransferOut: (name) => setDialog({ mode: 'transferOut', value: name, error: null }),
-        onTransferIn: (hover) => setDialog({ mode: 'transferIn', source: hover.home, value: hover.name, error: null }),
         onEnter: cancelRunHide,
         onLeave: scheduleRunHide,
       })
 
       const nodePreviewEl = h(NodePreviewCard, {
-        key: 'node-preview',
+        key: 'node-preview', anchor: previewAnchor,
         hidden: barMenu === null || barMenu.open !== true || barSection === null,
       })
 
@@ -10942,7 +10205,7 @@ const thumbCache = new Map()
               background: 'var(--dsw-alias-bg-layer-1)',
               border: '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '8px',
-              boxShadow: '0 10px 26px rgba(0, 0, 0, 0.28)',
+              boxShadow: 'var(--nc-shadow)',
               overflow: 'hidden',
               willChange: 'transform',
             },
@@ -11107,8 +10370,6 @@ const thumbCache = new Map()
       function startExtensionDrag(event, extension) {
         if (event.button !== 0) return
         event.stopPropagation()
-        const target = event.currentTarget
-        suppressTileClickRef.current = false
         extensionDragRef.current = {
           id: extension.id,
           pointerId: event.pointerId,
@@ -11118,8 +10379,7 @@ const thumbCache = new Map()
           y: event.clientY,
         }
         if (extensionHoldTimerRef.current !== 0) clearTimeout(extensionHoldTimerRef.current)
-        // The timer only arms the tile; travelling then turns it into a drag, while a click
-        // (press + release without movement) still reaches the service toggle.
+        // A hold followed by motion changes the priority.
         extensionHoldTimerRef.current = setTimeout(() => {
           extensionHoldTimerRef.current = 0
           const drag = extensionDragRef.current
@@ -11169,13 +10429,11 @@ const thumbCache = new Map()
         }
         if (drag === null) return
         if (drag.started !== true) {
-          // A press without travel is a click; the tile's click handler takes it from here.
           extensionDragRef.current = null
           return
         }
         extensionDragRef.current = null
         setExtensionDrag(null)
-        suppressTileClickRef.current = true
         if (drag.moved === true) void persistExtensionOrder()
       }
 
@@ -11198,19 +10456,19 @@ const thumbCache = new Map()
       const panelsEl = extensionFeatures.panels
         .filter((panel) => openPanels.includes(panel.id))
         .map((panel) => h('div', {
-          key: 'panel:' + panel.id,
+          key: 'panel:' + panel.id, className: 'nc-addon-frame',
           style: {
             position: 'absolute',
             left: '10px',
-            top: '45px',
+            top: 'calc(var(--nc-bar-h) + 6px)',
             width: (typeof panel.width === 'number' ? panel.width : 260) + 'px',
+            maxWidth: 'calc(100% - 20px)',
             maxHeight: '60%',
             display: 'flex',
             flexDirection: 'column',
             background: 'var(--dsw-alias-bg-layer-1)',
             border: '1px solid var(--dsw-alias-border-l2)',
             borderRadius: '10px',
-            boxShadow: '0 8px 26px rgba(0, 0, 0, 0.22)',
             zIndex: 26,
             overflow: 'hidden',
           },
@@ -11228,13 +10486,13 @@ const thumbCache = new Map()
           }, [
             h('span', {
               key: 'title',
-              style: { flex: '1 1 auto', fontSize: '11px', fontWeight: '500', color: 'var(--dsw-alias-label-primary)' },
+              style: { flex: '1 1 auto', minWidth: 0, fontSize: '14px', fontWeight: 600, color: 'var(--nc-ink)' },
             }, panel.title ?? panel.id),
             h('button', {
               key: 'close',
               type: 'button',
               title: tr('extensions.close'),
-              style: { ...S.iconBtn, width: '18px', height: '18px' },
+              style: { ...S.iconBtn, width: '28px', height: '28px' },
               onClick: () => setOpenPanels((current) => current.filter((id) => id !== panel.id)),
             }, Glyph('close', 10)),
           ]),
@@ -11256,21 +10514,19 @@ const thumbCache = new Map()
               ...doorPinned(),
               position: 'absolute',
               right: '10px',
-              top: '45px',
-              // 1.5× the button's width, growing leftwards: the button itself stays 26px.
-              width: '39px',
+              top: 'calc(var(--nc-bar-h) + 6px)',
+              width: '46px',
               padding: '2px',
               boxSizing: 'border-box',
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
               gap: '6px',
-              maxHeight: Math.max(80, shellSize().h - 173) + 'px',
+              maxHeight: 'calc(100% - var(--nc-bar-h) - 16px)',
               overflowY: 'auto',
               background: 'var(--dsw-alias-bg-layer-1)',
               border: '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '9px',
-              boxShadow: '0 8px 26px rgba(0, 0, 0, 0.22)',
               zIndex: 27,
             },
             onPointerDown: (event) => event.stopPropagation(),
@@ -11290,37 +10546,14 @@ const thumbCache = new Map()
               },
             }, Glyph('panel', 18))),
             ...extensions.map((extension) => {
-              // An extension that registered a backend owns a service; its icon is the switch.
-              const backend = backends.find((item) => item.extension === extension.id)
-              const status = backend === undefined ? null : serviceStateOf(backend.id)
-              const ring = status === 'ready'
-                ? 'var(--dsw-alias-state-success-primary)'
-                : status === 'starting'
-                  ? 'var(--dsw-alias-state-business-primary)'
-                  : 'var(--dsw-alias-border-l2)'
-              const startedAt = backend === undefined ? 0 : (serviceStates[backend.id]?.startedAt ?? 0)
-              const elapsed = status === 'starting' && startedAt > 0
-                ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
-                : 0
-              // An extension may bring a source instead of a service: its tile then opens it.
-              const sourceOfTile = extensionFeatures.sources.find((item) => item.extension === extension.id)
-              const title = backend === undefined
-                ? extensionTitle(extension)
-                : status === 'ready'
-                  ? tr('service.stopHint', { name: backend.name ?? backend.id })
-                  : status === 'starting'
-                    ? tr('service.startingHint', { name: backend.name ?? backend.id }) + ' ' + elapsed + 's'
-                    : tr('service.startHint', { name: backend.name ?? backend.id })
-              return h('button', {
+              const title = [extension.name || extension.id, extension.enabled === false ? tr('extensions.off') : '', extensionErrors[extension.id], tr('extensions.dragHint')].filter(Boolean).join(' · ')
+              return h('div', {
               key: 'extension:' + extension.id,
-              type: 'button',
               title,
               'data-extension-tile': extension.id,
               style: {
-                ...(extension.present === false ? { ...S.extensionTile, opacity: 0.45 } : S.extensionTile),
-                cursor: backend === undefined && sourceOfTile === undefined ? 'grab' : 'pointer',
-                borderColor: ring,
-                borderWidth: '2px',
+                ...S.extensionTile, opacity: extension.enabled === false || extension.present === false ? 0.5 : 1,
+                cursor: extensionDrag === extension.id ? 'grabbing' : 'grab',
                 ...(extensionDrag === extension.id
                   ? { opacity: 0.55, boxShadow: '0 0 0 2px var(--dsw-alias-brand-primary)' }
                   : null),
@@ -11351,28 +10584,9 @@ const thumbCache = new Map()
                   extensionDragRef.current = null
                 }
               },
-              onClick: (event) => {
-                event.stopPropagation()
-                if (suppressTileClickRef.current === true) {
-                  suppressTileClickRef.current = false
-                  return
-                }
-                if (backend !== undefined) {
-                  void toggleBackendService(backend)
-                  return
-                }
-                if (sourceOfTile !== undefined) selectSource(sourceOfTile.id)
-              },
-              onContextMenu: (event) => {
-                event.preventDefault()
-                event.stopPropagation()
-                openMenu(event, [{
-                  label: tr('extensions.remove'),
-                  run: () => setDialog({ mode: 'remove-extension', value: extension.id, name: extension.name, error: null }),
-                }])
-              },
+              onContextMenu: event => { event.preventDefault(); event.stopPropagation() },
             }, [
-              typeof extension.icon === 'string' && extension.icon !== ''
+              extension.enabled !== false && typeof extension.icon === 'string' && extension.icon !== ''
                 ? h('img', {
                     key: 'icon',
                     src: extensionIconUrl(extension),
@@ -11392,38 +10606,8 @@ const thumbCache = new Map()
                     },
                   })
                 : Glyph('puzzle', 16),
-              status === 'starting'
-                ? h('span', {
-                    key: 'timer',
-                    style: {
-                      position: 'absolute',
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      padding: '1px 0',
-                      textAlign: 'center',
-                      fontSize: '9px',
-                      lineHeight: '11px',
-                      color: '#fff',
-                      background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 80%, black)',
-                      borderBottomLeftRadius: '4px',
-                      borderBottomRightRadius: '4px',
-                      pointerEvents: 'none',
-                    },
-                  }, elapsed + 's')
-                : null,
             ])
             }),
-            h('button', {
-              key: 'extension-add',
-              type: 'button',
-              title: tr('extensions.add'),
-              style: { ...S.extensionTile, ...S.extensionTileAdd },
-              onClick: (event) => {
-                event.stopPropagation()
-                setExtensionDialog({ busy: false, error: null })
-              },
-            }, Glyph('plus', 18)),
             h('button', {
               key: 'extension-settings',
               type: 'button',
@@ -11436,37 +10620,145 @@ const thumbCache = new Map()
             }, Glyph('gear', 18)),
           ])
 
-      const extensionDialogEl = extensionDialog === null
-        ? null
-        : h('div', {
-            key: 'extension-dialog',
-            style: {
-              position: 'absolute',
-              left: '50%',
-              top: '50%',
-              ...doorCentered('translate(-50%, -50%)'),
-              width: '360px',
-              padding: '16px',
-              boxSizing: 'border-box',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px',
-              background: 'var(--dsw-alias-bg-layer-1)',
-              border: '1px solid var(--dsw-alias-border-l2)',
-              borderRadius: '10px',
-              boxShadow: '0 18px 40px rgba(0, 0, 0, 0.32)',
-              zIndex: 30,
-            },
-            onPointerDown: (event) => event.stopPropagation(),
-          }, [
-            h('div', {
-              key: 'title',
-              style: { fontSize: '13px', fontWeight: '500', color: 'var(--dsw-alias-label-primary)' },
-            }, tr('extensions.title')),
+      function extensionFailure(error) {
+        setSettingsError(error?.message ?? String(error))
+      }
+
+      async function toggleExtension(extension) {
+        const enabled = extension.enabled === false
+        setExtensionBusy(true)
+        setSettingsError(null)
+        try {
+          const response = await fetch('/node-canvas/extensions/enabled', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: extension.id, enabled }),
+          })
+          const payload = await response.json()
+          if (!response.ok || !payload.ok) throw new Error(payload.error || 'HTTP ' + response.status)
+          await loadExtensions()
+          loadPacks()
+          await loadAdapters()
+        } catch (error) { extensionFailure(error) }
+        finally { setExtensionBusy(false) }
+      }
+
+      async function exportExtension(extension) {
+        try {
+          const res = await fetch('/node-canvas/extensions/export?id=' + encodeURIComponent(extension.id), { cache: 'no-store' })
+          const { archive, error } = await res.json()
+          if (!res.ok || !archive) throw new Error(error || 'HTTP ' + res.status)
+          const link = document.createElement('a')
+          link.href = URL.createObjectURL(new Blob([JSON.stringify(archive)], { type: 'application/json' }))
+          link.download = extension.id + '.canvas-extension.json'
+          link.click()
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+        } catch (error) { extensionFailure(error) }
+      }
+
+      async function importExtension(file) {
+        if (!file) return
+        try {
+          const archive = JSON.parse(await file.text())
+          if (archive?.format !== 'canvas-extension' || archive.version !== 1 || !Array.isArray(archive.files)) throw new Error(tr('extensions.invalid'))
+          await installExtensionBody({ name: archive.name, files: archive.files, format: archive.format, version: archive.version })
+        } catch (error) { extensionFailure(error) }
+      }
+
+      function extensionActions(extension) {
+        const actions = []
+        if (extension.present !== false) {
+          actions.push({ glyph: extension.enabled ? 'pause' : 'play', label: tr(extension.enabled ? 'extensions.disable' : 'extensions.enable'), run: () => toggleExtension(extension) })
+          actions.push({ glyph: 'exportWorkflow', label: tr('extensions.export'), run: () => exportExtension(extension) })
+        }
+        if (extension.removable) actions.push({ glyph: 'trash', danger: true, label: tr('extensions.remove'), run: () => {
+          setDialog({ mode: 'remove-extension', value: extension.id, name: extension.name, error: null })
+        } })
+        return actions
+      }
+
+      function starterExtension(name) {
+        const id = 'custom-' + crypto.randomUUID()
+        const manifest = { id, name, version: '1.0.0', client: './client.mjs' }
+        const pack = { id: 'main', name, sources: [], nodes: [{ type: 'Echo', title: 'Echo', ports: [{ name: 'channel' }] }] }
+        return { name: id, files: [
+          { path: 'extension.json', text: JSON.stringify(manifest, null, 2) },
+          { path: 'pack.json', text: JSON.stringify(pack, null, 2) },
+          { path: 'program.mjs', text: `export const programs = {
+  async Echo({ ports, report }) {
+    await Promise.all((ports.channel ?? []).map(async line => {
+      const value = await line.receive()
+      report(value)
+      await line.send(value)
+    }))
+  },
+}\n` },
+          { path: 'client.mjs', text: `export function activate(ctx) {
+  ctx.commands.register({ label: ctx.name, run() {
+    ctx.notify(ctx.name + ' · ' + ctx.documents.snapshot().nodes.length)
+  } })
+}\n` },
+        ] }
+      }
+
+      function extensionDetails(selected) {
+        const { id } = selected
+        const busy = extensionBusy || settingsBusy
+        const button = (key, label, onClick, danger = false) => h('button', {
+          key, type: 'button', disabled: busy, onClick, style: { ...S.dialogButton, ...(danger ? { color: 'var(--nc-danger)' } : {}) },
+        }, label)
+        const row = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }
+        const caption = { fontSize: 12, color: 'var(--nc-muted)', overflowWrap: 'anywhere' }
+        const own = packs.filter(pack => pack.extension === id)
+        return [
+            h('div', { key: 'status', style: { ...row, fontSize:12 } }, [
+              h('span', { key:'enabled', style:{color: selected.enabled ? 'var(--nc-key)' : 'var(--nc-muted)'} }, tr(selected.enabled ? 'extensions.on' : 'extensions.off')),
+              h('span', { key:'id', style:caption }, id),
+            ]),
+            selected.description && h('div', { key: 'desc', style: caption }, selected.description),
+            h('div', { key: 'path', style: { ...caption, userSelect: 'text', cursor: 'text' } }, selected.path),
+            selected.present === false ? h('span', { key:'missing' }, tr('extensions.missing')) : null,
+            extensionErrors[id] && h('div', { key: 'activation-error', style: { ...caption, color:'var(--nc-danger)' } }, extensionErrors[id]),
+            ...own.map(pack => h('div', { key: 'pack:' + pack.id, style: caption }, pack.name + ' · ' + (pack.error || pack.nodes.length + (prefersChinese() ? ' 个节点' : ' nodes')))),
+            h('div', { key:'detail-actions', style:row }, extensionActions(selected).map(a => button(a.glyph, a.label, a.run, a.danger))),
+        ]
+      }
+
+      function extensionTools() {
+        const busy = extensionBusy
+        return [
+          h('div', { key:'section-title', style:{ ...S.settingsSectionTitle, display:'flex', alignItems:'center', justifyContent:'space-between' } }, [
+            h('span', {key:'name'}, tr('extensions.manage')),
+            h('button', {key:'reload', type:'button', disabled:busy, style:S.dialogButton, onClick: () => {
+              setSettingsError(null); loadPacks(); loadExtensions(); void loadAdapters()
+            }}, tr('extensions.reload')),
+          ]),
+          h('div', { key:'tools', style:S.settingsBody }, [
+            removedBuiltins.length > 0 ? h('div', {key:'removed', style:S.settingsField}, [
+              h('strong', {key:'label',style:{fontSize:13}}, tr('extensions.removedBuiltins')),
+              ...removedBuiltins.map(item => h('div', {key:'removed:' + item.id, style:S.settingsRow}, [
+                h('span', {key:'name',title:item.id,style:{...S.settingsIndexName,flex:1}}, item.name),
+                h('button', {key:'restore',type:'button',style:S.dialogButton,disabled:busy,
+                  onClick:()=>changeExtensionRegistration(item.id, true)}, tr('extensions.restore')),
+              ])),
+            ]) : null,
+            h('form', { key:'create', style:S.settingsField, onSubmit:event => {
+              event.preventDefault()
+              const value = event.currentTarget.elements.namedItem('name').value.trim()
+              if (value) void installExtensionBody(starterExtension(value), true)
+            } }, [
+              h('div', { key:'row', style:S.settingsRow }, [
+                h('input', {key:'name', name:'name', required:true, maxLength:80, placeholder:tr('extensions.name'), 'aria-label':tr('extensions.name'), style:S.settingsInput}),
+                h('button', {key:'submit', type:'submit', disabled:busy, style:S.dialogButton}, tr('extensions.create')),
+              ]),
+              h('div', {key:'hint',style:S.settingsHint},tr('extensions.template')),
+            ]),
+            h('strong', {key:'add',style:{fontSize:13}},tr('extensions.add')),
             h('div', {
               key: 'hint',
               style: { fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)' },
             }, tr('extensions.hint')),
+            h('input', { key:'archive', type:'file', accept:'.json', disabled:busy, 'aria-label':tr('extensions.add'),
+              onChange: event => { void importExtension(event.target.files?.[0]); event.target.value = '' } }),
             h('div', {
               key: 'drop',
               style: S.extensionDrop,
@@ -11479,12 +10771,14 @@ const thumbCache = new Map()
                 event.stopPropagation()
                 void (async () => {
                   try {
+                    const first = event.dataTransfer.files?.[0]
+                    if (first?.name.endsWith('.canvas-extension.json')) return await importExtension(first)
                     const files = await readDroppedFolder(event.dataTransfer)
                     const slash = files[0].path.indexOf('/')
                     const name = slash < 0 ? '' : files[0].path.slice(0, slash)
                     await installExtensionBody({ name, files })
                   } catch (error) {
-                    setExtensionDialog((current) => (current === null ? current : { ...current, error: error.message }))
+                    extensionFailure(error)
                   }
                 })()
               },
@@ -11514,7 +10808,7 @@ const thumbCache = new Map()
                 onKeyDown: (event) => {
                   event.stopPropagation()
                   if (event.key === 'Enter') void registerExtensionPath(event.currentTarget.value)
-                  if (event.key === 'Escape') setExtensionDialog(null)
+                  if (event.key === 'Escape') closeSettings()
                 },
               }),
               h('button', {
@@ -11527,20 +10821,10 @@ const thumbCache = new Map()
                 },
               }, tr('extensions.register')),
             ]),
-            extensionDialog.error === null || extensionDialog.error === undefined ? null : h('div', {
-              key: 'error',
-              style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary)' },
-            }, extensionDialog.error),
-            h('div', {
-              key: 'actions',
-              style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' },
-            }, h('button', {
-              key: 'close',
-              type: 'button',
-              style: S.dialogButton,
-              onClick: () => setExtensionDialog(null),
-            }, tr('extensions.close'))),
-          ])
+            settingsError && h('div', {key:'error', role:'alert', style:S.settingsFieldError}, settingsError),
+          ]),
+        ]
+      }
 
       // A hover card opens to the left of the tile, outside the scrolling menu (which would clip it).
       const hoveredExtension = extensionHover === null || extensionMenu !== true
@@ -11553,24 +10837,45 @@ const thumbCache = new Map()
             style: {
               ...doorPinned(),
               position: 'absolute',
-              right: '57px',
+              right: '64px',
               top: extensionHover.top + 'px',
               zIndex: 28,
               pointerEvents: 'none',
             },
           }, renderExtensionHover(hoveredExtension, extensionFeatures.hovers[0]))
 
+      function inspectBox(title, body, close, confirm) {
+        return h('section', { role:'dialog', key:'inspection', className:'nc-form nc-inspection', 'aria-label':title, onPointerDown:event=>event.stopPropagation(),
+          onKeyDown:event=>{ event.stopPropagation(); if (event.key === 'Escape') close() },
+          style: { position:'absolute', left:'50%', top:'calc(var(--nc-bar-h) + 12px)', ...doorCentered('translateX(-50%)'), width:'min(580px, 92%)', maxHeight:'75%',
+            display:'flex', flexDirection:'column', padding:'16px', boxSizing:'border-box', gap:'10px', zIndex:36, borderRadius:'12px',
+            color:'var(--dsw-alias-label-primary)', background:'var(--dsw-alias-bg-layer-1)', border:'1px solid var(--dsw-alias-border-l2)' },
+        }, [h('strong',{key:'title',style:dialogTitle},title),h('div',{key:'body',style:{ overflow:'auto', fontSize:'12px', whiteSpace:'pre-wrap', overflowWrap:'anywhere' }},body),
+          h('div',{key:'actions',style:{display:'flex',gap:'8px',justifyContent:'flex-end'}},[
+            h('button',{key:'close',type:'button',autoFocus:true,onClick:close,style:S.dialogButton},tr(confirm ? 'dialog.cancel' : 'extensions.close')),
+            confirm ? h('button',{key:'run',type:'button',onClick:confirm,style:{...S.dialogButton,...S.dialogButtonPrimary}},tr('run.once')) : null])])
+      }
+      const inspectionEl = inspectRun && runDetail ? inspectBox(tr('run.detail') + ' · ' + (runDetail.workflow ?? ''), [
+          runDetail.error, runDetail.archiveError, runDetail.archived ? tr('run.archived') : null,
+          ...Object.entries(runDetail.nodes ?? {}).map(([id, item]) => {
+            const title = graph.nodes.find(n=>n.id === id)?.title || item.classType
+            const duration = item.startedAt && item.finishedAt ? ' · ' + (item.finishedAt - item.startedAt) + ' ms' : ''
+            return title + ' · ' + tr('run.' + item.status) + duration + (item.value != null ? ' · ' + item.value : '') + (item.error ? '\n' + item.error : '')
+          }), ...((runDetail.log ?? []).filter(entry=>entry.message).map(entry=>String(entry.message))),
+        ].filter(Boolean).join('\n'), () => setInspectRun(false)) : null
+
       const dialogEl = dialog === null
         ? null
         : h('div', {
-            key: 'name-dialog',
+            key: 'name-dialog', className: 'nc-form',
             style: {
               position: 'absolute',
               left: '50%',
-              top: '56px',
+              top: 'calc(var(--nc-bar-h) + 12px)',
               ...doorCentered('translateX(-50%)'),
-              width: '288px',
-              padding: '14px',
+              width: 'min(380px, 94%)',
+              maxHeight: 'calc(100% - 80px)', overflowY: 'auto',
+              padding: '20px',
               boxSizing: 'border-box',
               display: 'flex',
               flexDirection: 'column',
@@ -11578,39 +10883,30 @@ const thumbCache = new Map()
               background: 'var(--dsw-alias-bg-layer-1)',
               border: '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '10px',
-              boxShadow: '0 18px 40px rgba(0, 0, 0, 0.32)',
-              zIndex: 30,
+              boxShadow: 'var(--nc-dialog-shadow)',
+              zIndex: dialog.mode === 'remove-extension' ? 33 : 30,
             },
             onPointerDown: (event) => event.stopPropagation(),
           }, [
             h('div', {
               key: 'title',
-              style: { fontSize: '13px', fontWeight: '500', color: 'var(--dsw-alias-label-primary)' },
+              style: dialogTitle,
             }, dialog.mode === 'save'
               ? tr('dialog.saveTitle')
               : dialog.mode === 'saveAs'
                 ? tr('dialog.saveAsTitle')
                 : dialog.mode === 'rename'
                   ? tr('dialog.renameTitle')
-                  : dialog.mode === 'transferOut'
-                    ? tr('dialog.transferOutTitle')
-                    : dialog.mode === 'transferIn'
-                      ? tr('dialog.transferInTitle')
                   : dialog.mode === 'cannotRun'
                     ? tr('dialog.cannotRunTitle')
                     : dialog.mode === 'remove-extension'
                       ? tr('extensions.removeTitle')
                       : tr('dialog.deleteTitle')),
             dialog.mode === 'delete' || dialog.mode === 'remove-extension' || dialog.mode === 'cannotRun'
-              || dialog.mode === 'transferOut' || dialog.mode === 'transferIn'
               ? h('div', {
                   key: 'message',
                   style: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
-                }, dialog.mode === 'transferOut'
-                  ? tr('dialog.transferOutMessage')
-                  : dialog.mode === 'transferIn'
-                    ? tr('dialog.transferInMessage')
-                : dialog.mode === 'cannotRun'
+                }, dialog.mode === 'cannotRun'
                   ? tr('dialog.cannotRunMessage')
                   : dialog.mode === 'remove-extension'
                     ? tr('extensions.removeMessage', { name: dialog.name ?? dialog.value })
@@ -11667,48 +10963,30 @@ const thumbCache = new Map()
                       ...S.dialogButton,
                       background: 'var(--dsw-alias-state-error-primary)',
                       borderColor: 'transparent',
-                      color: 'var(--dsw-alias-label-primary-inverted)',
+                      color: 'var(--nc-bg)',
                     }
                   : { ...S.dialogButton, ...S.dialogButtonPrimary },
                 onClick: () => {
                   if (dialog.mode === 'delete') {
-                    if (typeof dialog.source === 'string' && dialog.source !== '') {
-                      if (sourceOfHome(dialog.source) !== null) void deleteSourceWorkflow(dialog.source, dialog.value)
-                      else void deleteBackendWorkflow(dialog.source, dialog.value)
-                    } else {
-                      void deleteWorkflow(dialog.value)
-                    }
+                    void deleteWorkflow(dialog.value)
                     return
                   }
                   if (dialog.mode === 'cannotRun') {
                     setDialog(null)
                     return
                   }
-                  if (dialog.mode === 'transferOut') {
-                    setDialog(null)
-                    void transferOutOfMixed(dialog.value)
-                    return
-                  }
-                  if (dialog.mode === 'transferIn') {
-                    setDialog(null)
-                    void transferToMixed(dialog.value, dialog.source)
-                    return
-                  }
                   if (dialog.mode === 'remove-extension') {
                     setDialog(null)
-                    void removeExtension(dialog.value)
+                    void changeExtensionRegistration(dialog.value)
                     return
                   }
                   const field = nameInputRef.current
                   void submitWorkflowName(field === null ? dialog.value : field.value)
                 },
-              }, dialog.mode === 'transferOut'
-                ? tr('dialog.transferOut')
-                : dialog.mode === 'transferIn'
-                  ? tr('dialog.transferIn')
-              : dialog.mode === 'cannotRun'
+              }, dialog.mode === 'cannotRun'
                 ? tr('dialog.ok')
-                : dialog.mode === 'delete' || dialog.mode === 'remove-extension'
+                : dialog.mode === 'remove-extension' ? tr('extensions.confirmRemove')
+                : dialog.mode === 'delete'
                   ? tr('dialog.delete')
                   : tr('dialog.confirm')),
             ]),
@@ -11732,7 +11010,7 @@ const thumbCache = new Map()
               background: 'var(--dsw-alias-bg-layer-1)',
               border: '1px solid var(--dsw-alias-border-l2)',
               borderRadius: '8px',
-              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.28)',
+              boxShadow: 'var(--nc-shadow)',
             },
             onPointerDown: (event) => event.stopPropagation(),
           }, comboMenu.options.map((option) => h('div', {
@@ -11747,13 +11025,11 @@ const thumbCache = new Map()
             },
           }, option)))
 
-      // One window for every extension that declared settings in its manifest: an index on the
-      // left, the selected extension's form on the right.
-      const settingsSectionItem = settingsDialog === null ? null : settingsSection(settingsDialog.id)
+      // Extension controls share the same section as their optional manifest form.
       const settingsEl = settingsDialog === null
         ? null
         : h('div', {
-            key: 'settings-dialog',
+            key: 'settings-dialog', className: 'nc-form',
             style: { ...S.settingsWindow, ...doorCentered('translate(-50%, -50%)') },
             onPointerDown: (event) => event.stopPropagation(),
           }, [
@@ -11761,32 +11037,30 @@ const thumbCache = new Map()
               h('span', { key: 'icon', style: { display: 'flex', color: 'var(--dsw-alias-label-secondary)' } }, Glyph('gear', 15)),
               h('span', {
                 key: 'title',
-                style: { fontSize: '13px', fontWeight: '500', color: 'var(--dsw-alias-label-primary)' },
+                style: dialogTitle,
               }, tr('settings.title')),
               h('button', {
                 key: 'close',
                 type: 'button',
                 title: tr('settings.close'),
+                disabled: extensionBusy,
                 style: S.settingsClose,
                 onClick: closeSettings,
               }, Glyph('close', 14)),
             ]),
             h('div', { key: 'panes', style: S.settingsPanes }, [
-              h('div', { key: 'index', style: S.settingsIndex }, settingsSections().length === 0
-                ? h('div', { key: 'empty', style: { ...S.settingsHint, padding: '6px 8px' } }, tr('settings.empty'))
-                : settingsSections().map((item) => {
+              h('div', { key: 'index', style: S.settingsIndex }, settingsSections().map((item) => {
                     const active = settingsDialog.id === item.id
                     return h('button', {
                       key: 'section:' + item.id,
                       type: 'button',
                       title: item.name ?? item.id,
-                      style: active ? { ...S.settingsIndexItem, ...S.settingsIndexItemActive } : S.settingsIndexItem,
-                      onClick: () => {
-                        setSettingsError(null)
-                        setSettingsDialog({ id: item.id })
-                      },
+                      disabled: extensionBusy || settingsBusy,
+                      'aria-current': active ? 'page' : undefined,
+                      style: { ...S.settingsIndexItem, ...(active ? S.settingsIndexItemActive : {}), opacity: item.enabled === false && !active ? 0.65 : 1 },
+                      onClick: () => { if (!active) selectSettings(item.id) },
                     }, [
-                      item.icon === null || item.icon === undefined
+                      !item.icon || item.enabled === false
                         ? h('span', { key: 'icon', style: S.settingsIndexIcon },
                             Glyph(item.core === true ? 'gear' : 'puzzle', 13))
                         : h('img', {
@@ -11802,8 +11076,9 @@ const thumbCache = new Map()
                       h('span', { key: 'name', style: S.settingsIndexName }, item.name ?? item.id),
                     ])
                   })),
-              h('div', { key: 'panel', style: S.settingsPanel }, settingsSectionItem === null
-                ? h('div', { key: 'empty', style: { ...S.settingsHint, padding: '12px' } }, tr('settings.empty'))
+              h('div', { key: 'panel:' + settingsDialog.id, style: S.settingsPanel }, settingsSectionItem === null
+                ? h('div', { key:'empty', style: S.settingsHint }, tr('settings.empty'))
+                : settingsSectionItem.tools ? extensionTools()
                 : settingsSectionItem.core === true
                   ? [
                       h('div', { key: 'section-title', style: S.settingsSectionTitle }, settingsSectionItem.name),
@@ -11831,7 +11106,9 @@ const thumbCache = new Map()
                     ]
                   : [
                     h('div', { key: 'section-title', style: S.settingsSectionTitle }, settingsSectionItem.name ?? settingsSectionItem.id),
-                    h('div', { key: 'fields', style: S.settingsBody }, settingsSectionItem.settings.map((field) => h('label', {
+                    h('div', { key: 'fields', style: S.settingsBody }, [
+                      ...extensionDetails(settingsSectionItem),
+                      ...(settingsSectionItem.settings ?? []).map((field) => h('label', {
                       key: 'field:' + field.key,
                       style: S.settingsField,
                     }, [
@@ -11892,29 +11169,25 @@ const thumbCache = new Map()
                       settingsFieldErrors[field.key] === undefined
                         ? null
                         : h('span', { key: 'error', style: S.settingsFieldError }, settingsFieldErrors[field.key]),
-                    ]))),
+                    ]))]),
                     settingsError === null
                       ? null
                       : h('div', {
                           key: 'error',
                           style: { padding: '0 12px 8px', fontSize: '11px', color: 'var(--dsw-alias-state-error-primary)' },
                         }, settingsError),
-                    h('div', { key: 'footer', style: S.settingsFooter }, [
-                      settingsSectionItem.core === true
-                        ? null
-                        : h('span', { key: 'stored', style: S.settingsHint }, tr('settings.stored')),
+                    fieldOwner && h('div', { key: 'footer', style: S.settingsFooter }, [
+                      h('span', { key: 'stored', style: S.settingsHint }, tr('settings.stored')),
                       h('button', {
-                        key: 'cancel',
+                        key: 'settings-cancel',
                         type: 'button',
                         style: S.dialogButton,
                         onClick: closeSettings,
                       }, tr('settings.cancel')),
-                      settingsSectionItem.core === true
-                        ? null
-                        : h('button', {
+                      h('button', {
                             key: 'save',
                             type: 'button',
-                            disabled: settingsBusy,
+                            disabled: settingsBusy || extensionBusy,
                             style: { ...S.dialogButton, ...S.dialogButtonPrimary, opacity: settingsBusy ? 0.6 : 1 },
                             onClick: () => {
                               void saveSettings()
@@ -11928,7 +11201,7 @@ const thumbCache = new Map()
       const settingsPickerEl = settingsPicker === null
         ? null
         : h('div', {
-            key: 'settings-picker',
+            key: 'settings-picker', className: 'nc-form',
             style: { ...S.pickerWindow, ...doorCentered('translate(-50%, -50%)') },
             onPointerDown: (event) => event.stopPropagation(),
           }, [
@@ -11936,7 +11209,7 @@ const thumbCache = new Map()
               h('span', { key: 'icon', style: { display: 'flex', color: 'var(--dsw-alias-label-secondary)' } }, Glyph('folder', 15)),
               h('span', {
                 key: 'title',
-                style: { fontSize: '13px', fontWeight: '500', color: 'var(--dsw-alias-label-primary)' },
+                style: dialogTitle,
               }, settingsPicker.kind === 'file' ? tr('settings.pickFile') : tr('settings.pickDirectory')),
               h('button', {
                 key: 'close',
@@ -12022,13 +11295,14 @@ const thumbCache = new Map()
       const page = h('div', {
         key: 'page',
         ref: pageRef,
-        style: pageStyle,
+        className: 'nc-workspace',
+        style: { ...chrome, ...pageStyle },
         // One handler for the whole panel: keys pressed while the toolbar or the library has
         // focus must still reach the canvas, which a shell-only handler would miss.
         onKeyDown,
         onDragOver: canvasDragOver,
         onDrop: canvasDrop,
-      }, [bandStyle, toolbar, shell, barMenuEl, barSubmenuEl, resizeWidthEl, resizeSplitEl, runButtonEl, nodePreviewEl, nodeGhostEl, dialogEl, viewerEl, extensionMenuEl, extensionDialogEl, extensionHoverEl, settingsEl, settingsPickerEl, panelsEl, comboMenuEl])
+      }, [bandStyle, toolbar, shell, barMenuEl, barSubmenuEl, resizeWidthEl, resizeSplitEl, runButtonEl, nodePreviewEl, nodeGhostEl, dialogEl, inspectionEl, viewerEl, extensionMenuEl, extensionHoverEl, settingsEl, settingsPickerEl, panelsEl, comboMenuEl])
 
       // The frame is what the host lays out. The page inside it becomes a fixed sheet while the
       // door is open, so the frame is the only place the canvas can still be located: its left edge

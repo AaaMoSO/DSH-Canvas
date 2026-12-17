@@ -74,10 +74,11 @@ const patches = [
     'const [slide, setSlide] = React.useState({ page: 180, content: 0, animate: false })'],
   ['const [door, setDoor] = React.useState(null)',
     'const [door, setDoor] = React.useState({ left: 0, top: 40, width: 1200, height: 860, flush: true })'],
-  // Draw the band with the source list in it: a row component reaching for a helper that stayed
-  // behind in the panel must fail here, not on screen.
   ["const [barSection, setBarSection] = useStored('barSection', null)",
-    "const [barSection, setBarSection] = ['source', () => {}]"],
+    "const [barSection, setBarSection] = ['nodes', () => {}]"],
+  ["useStored('extensions', [])", "[[{id:'sample',name:'Demo',enabled:true,removable:true,settings:[]},{id:'core',name:'Other',origin:'bundled',removable:true,enabled:false,settings:[{key:'size',type:'number'}]}],()=>{}]"],
+  ['const [removedBuiltins, setRemovedBuiltins] = React.useState([])', "const [removedBuiltins, setRemovedBuiltins] = [[{id:'wire-demo',name:'Demo'}],()=>{}]"],
+  ["useStored('extensionMenu', false)", "useStored('extensionMenu', true)"],
   // The slot is wrapped in an error boundary; the harness renders the canvas itself.
   ['        }, CanvasPanel))', '        }, Panel))'],
 ]
@@ -119,11 +120,21 @@ function hydrate(node) {
   return { ...node, children: hydrate(children) }
 }
 const tree = hydrate(Panel())
+const elements = new Map()
+const keys = new Set()
 const found = []
 const all = []
 const walk = (node) => {
   if (node === null || node === undefined || typeof node !== 'object') return
   if (Array.isArray(node)) { node.forEach(walk); return }
+  if (node.key === 'extension-dialog' || node.key === 'extension-add') throw Error('Unexpected management popup or shortcut')
+  elements.set(node.key, node)
+  if (['settings-dialog','index','fields','detail-actions','tools'].includes(node.key) && Array.isArray(node.children)) {
+    const siblings = node.children.filter(Boolean).map(child => child.key)
+    const duplicate = siblings.find((key, i) => siblings.indexOf(key) !== i)
+    if (duplicate !== undefined) throw Error('Duplicate settings key: ' + duplicate)
+  }
+  keys.add(node.key)
   if (node.props !== undefined && node.props.style !== undefined) {
     const s = node.props.style
     all.push(s)
@@ -136,10 +147,40 @@ walk(tree)
 const minimapDiv = all.find((s) => s.cursor === 'crosshair')
 const pageStyle = all.find((s) => s.position === 'fixed')
 const menuVars = found.find((s) => '--nc-menu-w' in s)
-if (ranComponents === 0) {
-  console.log('FAIL no child component was rendered by the harness')
-  process.exit(1)
+for (const key of ['search','section:nodes','section:workflows','extension-menu','extension:sample','extension-settings']) {
+  if (!keys.has(key)) throw Error('Missing panel element ' + key)
 }
+function click(key) {
+  const item = elements.get(key)
+  if (!item || item.props.disabled || typeof item.props.onClick !== 'function') throw Error('Unavailable action: ' + key)
+  item.props.onClick({stopPropagation(){}})
+  elements.clear()
+  walk(hydrate(Panel()))
+}
+function expectKeys(...names) {
+  for (const name of names) if (!elements.has(name)) throw Error('Missing settings element: ' + name)
+}
+if (elements.get('extension:sample').props.onClick || elements.has('settings-dialog')) throw Error('Extension icon opens a popup')
+click('extension-settings')
+expectKeys('settings-dialog','section:/general','section:/extensions','section:sample','section:core')
+click('section:sample')
+expectKeys('detail-actions','pause','exportWorkflow','trash')
+if (elements.has('footer')) throw Error('Empty form should have no save button')
+click('trash')
+expectKeys('name-dialog','settings-dialog')
+if (elements.get('name-dialog').props.style.zIndex <= elements.get('settings-dialog').props.style.zIndex) throw Error('Removal confirmation hidden')
+click('cancel')
+click('section:core')
+expectKeys('field:size','play','save')
+expectKeys('trash')
+click('trash')
+expectKeys('name-dialog')
+click('cancel')
+click('section:/extensions')
+expectKeys('create','reload','drop','archive','register','removed:wire-demo','restore')
+click('section:sample')
+expectKeys('detail-actions','pause')
+if (keys.has('section:source')) throw Error('Unexpected source picker')
 if (minimapDiv === undefined || pageStyle === undefined || menuVars === undefined) {
   console.log('FAIL the panel did not render its canvas: minimap/minimap vars missing')
   process.exit(1)

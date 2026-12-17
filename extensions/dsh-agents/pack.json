@@ -1,0 +1,44 @@
+{
+  "id": "main",
+  "name": "DSH Agents",
+  "source": "对话调用",
+  "nodes": [
+    {
+      "type": "DSHAgentCall",
+      "title": "调用对话",
+      "view": true,
+      "frame": "custom",
+      "width": 330,
+      "height": 262,
+      "minWidth": 292,
+      "minHeight": 234,
+      "description": "选择一个当前 DSH 对话，发送一次请求并等待，把最终回复正文交给下游。",
+      "fields": [
+        {
+          "name": "settings",
+          "type": "STRING",
+          "default": ""
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "default": ""
+        }
+      ],
+      "ports": [
+        {
+          "name": "提示词",
+          "side": "left"
+        },
+        {
+          "name": "文件",
+          "side": "left"
+        },
+        {
+          "name": "回复",
+          "side": "right"
+        }
+      ]
+    }
+  ]
+}

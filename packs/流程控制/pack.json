@@ -1,0 +1,64 @@
+{
+  "name": "流程控制",
+  "nodes": [
+    {
+      "type": "NCValue", "category": "flow", "display_name": "数值常量",
+      "inputs": [{"name":"value","type":"FLOAT","widget":true,"default":0}],
+      "outputs": [{"name":"number","type":"NUMBER"}]
+    },
+    {
+      "type": "NCAdd", "category": "flow", "display_name": "数值增量",
+      "inputs": [{"name":"value","type":"NUMBER"},{"name":"delta","type":"FLOAT","widget":true,"default":1}],
+      "outputs": [{"name":"result","type":"NUMBER"}]
+    },
+    {
+      "type": "NCCompare", "category": "flow", "display_name": "比较数值",
+      "inputs": [{"name":"value","type":"NUMBER"},{"name":"op","type":"COMBO","options":["<","<=","==","!=",">=",">"],"widget":true,"default":">="},{"name":"reference","type":"FLOAT","widget":true,"default":3}],
+      "outputs": [{"name":"condition","type":"BOOLEAN"}]
+    },
+    {
+      "type": "NCIf", "category": "flow", "display_name": "条件分支",
+      "description":"只把 value 传递给命中的分支。未选中的下游节点跳过执行，直至互斥合并。",
+      "inputs": [{"name":"condition","type":"BOOLEAN"},{"name":"value","type":"*"}],
+      "outputs": [{"name":"yes","type":"*"},{"name":"no","type":"*"}]
+    },
+    {
+      "type":"NCMerge", "category":"flow", "display_name":"互斥合并",
+      "description":"传递唯一活跃的输入，两个输入同时活跃时报错。null 也是有效数据。",
+      "inputs":[{"name":"a","type":"*"},{"name":"b","type":"*"}],
+      "outputs":[{"name":"value","type":"*"}]
+    },
+    {
+      "type":"NCSet", "category":"flow", "display_name":"写变量",
+      "description":"变量仅本次运行可见。将输出接到读变量的 after，确保先写后读。",
+      "inputs":[{"name":"value","type":"*"},{"name":"name","type":"STRING","widget":true,"default":"result"}],
+      "outputs":[{"name":"saved","type":"*"}]
+    },
+    {
+      "type":"NCGet", "category":"flow", "display_name":"读变量",
+      "description":"将写变量的输出或其下游接入 after，建立读取顺序。未赋值时报错。",
+      "inputs":[{"name":"after","type":"*"},{"name":"name","type":"STRING","widget":true,"default":"result"}],
+      "outputs":[{"name":"value","type":"*"}]
+    },
+    {
+      "type":"NCLoop", "category":"flow", "display_name":"有限循环",
+      "description":"把 value 传给子图，将 result 反馈到下一轮，直到 until 为真或达到 count（最多 100）。默认每轮加一，达到 3 提前退出。",
+      "width":380,
+      "inputs":[{"name":"value","type":"*"},{"name":"count","type":"INT","widget":true,"default":5,"min":1,"max":100},{"name":"body","type":"STRING","widget":true,"multiline":true,"default":"{\"nodes\":[{\"id\":\"add\",\"type\":\"NCAdd\",\"inputs\":{\"value\":{\"ref\":\"$value\"},\"delta\":1}},{\"id\":\"end\",\"type\":\"NCCompare\",\"inputs\":{\"value\":{\"ref\":\"add\"},\"op\":\">=\",\"reference\":3}}],\"result\":{\"ref\":\"add\"},\"until\":{\"ref\":\"end\"}}"}],
+      "outputs":[{"name":"result","type":"*"},{"name":"iterations","type":"NUMBER"}]
+    },
+    {
+      "type":"NCReview", "category":"flow", "display_name":"人工审核",
+      "description":"等待用户确认。通过后原样传递 value，拒绝时结束本次运行。",
+      "inputs":[{"name":"value","type":"*"},{"name":"message","type":"STRING","widget":true,"multiline":true,"default":"请检查上游结果，确认是否继续运行。"}],
+      "outputs":[{"name":"value","type":"*"}]
+    },
+    {
+      "type":"NCSubflow", "category":"flow", "display_name":"计算子流程",
+      "description":"执行一次内嵌 JSON 计算子图。可用本包的比较、条件、合并、增量和局部变量。默认值加一。",
+      "width":380,
+      "inputs":[{"name":"value","type":"*"},{"name":"body","type":"STRING","widget":true,"multiline":true,"default":"{\"nodes\":[{\"id\":\"add\",\"type\":\"NCAdd\",\"inputs\":{\"value\":{\"ref\":\"$value\"},\"delta\":1}}],\"result\":{\"ref\":\"add\"}}"}],
+      "outputs":[{"name":"result","type":"*"}]
+    }
+  ]
+}

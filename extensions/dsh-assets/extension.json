@@ -1,0 +1,7 @@
+{
+  "id": "dsh-assets",
+  "name": "DSH Assets · 资产库",
+  "version": "1.8.0",
+  "description": "按固定选择、选择篮或合集导入资产，输出到暂存箱、合集或链接目录。",
+  "icon": "./icon.svg"
+}

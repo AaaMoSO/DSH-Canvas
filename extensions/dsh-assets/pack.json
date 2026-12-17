@@ -1,0 +1,71 @@
+{
+  "id": "main",
+  "name": "DSH Assets",
+  "source": "资产库",
+  "nodes": [
+    {
+      "type": "DSHAssetsImport",
+      "title": "导入资产",
+      "view": true,
+      "frame": "custom",
+      "width": 330,
+      "height": 326,
+      "minWidth": 292,
+      "minHeight": 306,
+      "description": "从固定选择、选择篮或合集读取素材。文件口包含所有原件。",
+      "fields": [
+        {
+          "name": "settings",
+          "type": "STRING",
+          "default": ""
+        }
+      ],
+      "ports": [
+        {
+          "name": "图像",
+          "side": "right"
+        },
+        {
+          "name": "文本",
+          "side": "right"
+        },
+        {
+          "name": "文件",
+          "side": "right"
+        }
+      ]
+    },
+    {
+      "type": "DSHAssetsOutput",
+      "title": "输出资产",
+      "view": true,
+      "frame": "custom",
+      "width": 330,
+      "height": 326,
+      "minWidth": 292,
+      "minHeight": 306,
+      "description": "把图像、文本或文件保存到暂存箱、指定合集或永久链接的目录，重名自动编号。",
+      "fields": [
+        {
+          "name": "settings",
+          "type": "STRING",
+          "default": ""
+        }
+      ],
+      "ports": [
+        {
+          "name": "图像",
+          "side": "left"
+        },
+        {
+          "name": "文本",
+          "side": "left"
+        },
+        {
+          "name": "文件",
+          "side": "left"
+        }
+      ]
+    }
+  ]
+}
